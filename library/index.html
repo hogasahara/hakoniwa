@@ -312,6 +312,8 @@ function patch(mat, opt = {}) {
       fs = fs.replace('#include <color_fragment>', `#include <color_fragment>
         diffuseColor.rgb *= mix( 1.0, triTex( vWPos, normalize( vWNrm ) ) * 1.25, uTriAmt );`);
     }
+    if (opt.marks) fs = fs.replace('#include <color_fragment>', `#include <color_fragment>
+        { float mk = texture2D( bumpMap, vBumpMapUv ).r * 2.0; diffuseColor.rgb *= pow( vec3( mk ), vec3( 0.95, 0.8, 0.6 ) ); }`);
     if (opt.book) {
       sh.uniforms.tSpine = { value: texSpine }; sh.uniforms.tNz = { value: texNoise };
       sh.vertexShader = sh.vertexShader
@@ -625,6 +627,7 @@ const texGrain = (() => {
 const SHELTERS = [
   [-1.65, -5.25, 8.05, 4.65, 3.6], [-8.55, -3.05, -1.0, 1.75, 3.1], [-0.95, 3.95, 1.15, 5.2, 2.8], [-3.65, 1.1, -0.95, 4.25, 2.5],
   [9.7, 8.85, 14.3, 11.25, 2.65], [-16.5, -5.4, -12.3, -0.8, 2.4], [-23.3, 20.3, -16.7, 24.9, 3.3], [15.7, 20.7, 20.3, 24.3, 2.7],
+  [20.9, 3.9, 27.7, 9.5, 3.1], [28.4, 3.6, 33.6, 8.4, 2.9], [24.2, 19.7, 31.8, 24.9, 3.1],
 ];
 const WU = {
   tNoise: { value: texNoise },
@@ -675,6 +678,7 @@ const GEO = {
   cone: new THREE.ConeGeometry(0.5, 1, 12, 1),
   sph: new THREE.SphereGeometry(0.5, 14, 10),
   sphLo: new THREE.SphereGeometry(0.5, 8, 6),
+  leaf: new THREE.SphereGeometry(0.5, 6, 3),
 };
 // 角の丸い雪の塊（底は平ら）。法線は丸めた形から直接求めるので継ぎ目が出ない
 GEO.pillow = (() => {
@@ -713,6 +717,32 @@ function snowSlab(w, h, d, r) {
     if (dv.lengthSq() > 1e-10 && !(ty < -0.499)) { dv.normalize(); p.copy(inner).addScaledVector(dv, r); N.setXYZ(i, dv.x, dv.y, dv.z); }
     P.setXYZ(i, p.x, p.y, p.z);
   }
+  SLAB_CACHE.set(key, g);
+  return g;
+}
+
+// 広い雪の面：snowSlab を細かく割って、うねりと、縁の垂れや不揃いを足す
+function snowField(w, h, d, r) {
+  r = Math.min(r ?? Math.min(h * 0.8, 0.45), w / 2, d / 2, h);
+  const key = [w, h, d, r].map((v) => v.toFixed(2)).join(',') + ',f';
+  if (SLAB_CACHE.has(key)) return SLAB_CACHE.get(key);
+  const g = new THREE.BoxGeometry(1, 1, 1, clamp(Math.ceil(w / 0.4), 12, 40), 4, clamp(Math.ceil(d / 0.4), 10, 24));
+  const P = g.attributes.position, N = g.attributes.normal, hx = w / 2, hy = h / 2, hz = d / 2, o = w * 3.7 + d * 1.9;
+  const map = (t, a) => Math.sign(t) * (Math.abs(t) <= 0.38 ? (a * Math.abs(t)) / 0.38 : a + (r * (Math.abs(t) - 0.38)) / 0.12);
+  const q = new THREE.Vector3(), inner = new THREE.Vector3(), dv = new THREE.Vector3(), same = new Map(), low = [];
+  for (let i = 0; i < P.count; i++) {
+    const tx = P.getX(i), ty = P.getY(i), tz = P.getZ(i);
+    low[i] = N.getY(i) < -0.5;
+    if (!low[i]) { const k = Math.round(tx * 1e4) + ',' + Math.round(ty * 1e4) + ',' + Math.round(tz * 1e4); if (!same.has(k)) same.set(k, []); same.get(k).push(i); }
+    q.set(map(tx, hx - r), ty <= 0 ? lerp(-hy, hy - r, (ty + 0.5) / 0.5) : hy - r + (r * ty) / 0.5, map(tz, hz - r));
+    inner.set(clamp(q.x, -hx + r, hx - r), clamp(q.y, -hy, hy - r), clamp(q.z, -hz + r, hz - r)); dv.subVectors(q, inner);
+    if (dv.lengthSq() > 1e-10) { dv.normalize(); q.copy(inner).addScaledVector(dv, r); }
+    const k = (q.y + hy) / h, big = fbm(q.x * 0.42 + o, q.z * 0.42, 3), fine = fbm(q.x * 1.5 + o, q.z * 1.5 + 5, 3), rag = 0.16 * k * Math.min(1, r / 0.2) * fbm(q.x * 0.8 + o + 9, q.z * 0.8 + 3, 3);
+    q.y += k * k * h * (0.34 * big + 0.12 * fine); q.x += dv.x * rag; q.z += dv.z * rag;
+    P.setXYZ(i, q.x, q.y, q.z);
+  }
+  g.computeVertexNormals();
+  for (const l of same.values()) if (l.length > 1) { q.set(0, 0, 0); for (const i of l) q.add(dv.fromBufferAttribute(N, i)); q.normalize(); for (const i of l) N.setXYZ(i, q.x, q.y, q.z); }
   SLAB_CACHE.set(key, g);
   return g;
 }
@@ -758,11 +788,11 @@ class Builder {
   }
   // 雪の帽子：上面が y の場所に、幅 w・奥行 d・厚み h の柔らかい塊を載せる
   snow(w, d, h, x, y, z, ry = 0, rx = 0, rz = 0) {
-    this.add('snow', snowSlab(w, h, d), SNOW_COL, x, y + h / 2 - 0.02, z, 1, 1, 1, rx, ry, rz);
+    this.add('snow', (w * d > 3 ? snowField : snowSlab)(w, h, d), SNOW_COL, x, y + h / 2 - 0.02, z, 1, 1, 1, rx, ry, rz);
   }
   // 中心で置く雪の塊
   snowC(x, y, z, w, h, d, rx = 0, ry = 0, rz = 0) {
-    this.add('snow', snowSlab(w, h, d, Math.min(h, w, d) * 0.5), SNOW_COL, x, y, z, 1, 1, 1, rx, ry, rz);
+    this.add('snow', (Math.max(w, d) > 2.6 ? snowField : snowSlab)(w, h, d, Math.min(h, w, d) * 0.5), SNOW_COL, x, y, z, 1, 1, 1, rx, ry, rz);
   }
   build(parent, opt = {}) {
     const out = {};
@@ -868,8 +898,8 @@ function groundH(x, z) {
   // 裏手の山
   h += smooth(-8, -25, z) * (3.2 + fbm(x * 0.05 + 7, z * 0.05) * 2.2);
   // 道の両脇の雪の土手（道を開けた分の雪）
-  const bankN = Math.exp(-((z - 11.4) ** 2) / 0.45) * (0.75 + 0.25 * fbm(x * 0.3, 1));
-  const bankS = Math.exp(-((z - 17.6) ** 2) / 0.6) * (1.0 + 0.3 * fbm(x * 0.25, 5));
+  const bankN = Math.exp(-((z - 11.4) ** 2) / 0.45) * (0.75 + 0.25 * fbm(x * 0.3, 1) + 0.3 * fbm(x * 1.5, z * 1.5, 3));
+  const bankS = Math.exp(-((z - 17.6) ** 2) / 0.6) * (1.0 + 0.3 * fbm(x * 0.25, 5) + 0.3 * fbm(x * 1.4 + 4, z * 1.4, 3));
   const cutPath = 1 - smooth(1.1, 1.9, Math.abs(x));
   const cutBus = 1 - smooth(0, 1, rectDist(x, z, 9.6, 15.6, 9.0, 12.4));
   h += bankN * (1 - Math.max(cutPath, cutBus)) + bankS;
@@ -882,7 +912,7 @@ function groundH(x, z) {
   // 道（平ら）と、轍
   const road = smooth(ROAD.z0 - 0.6, ROAD.z0 + 0.2, z) * (1 - smooth(ROAD.z1 - 0.2, ROAD.z1 + 0.6, z));
   let rh = 0.06 - 0.035 * (Math.exp(-((z - 13.5) ** 2) / 0.05) + Math.exp(-((z - 15.4) ** 2) / 0.05));
-  h = lerp(h, rh, road);
+  h = lerp(h + 0.07 * fbm(x * 0.55, z * 0.9 + 3, 3), rh, road);
   // 玄関までの踏み固めた道とバス停の前
   const path = (1 - smooth(0.9, 1.6, Math.abs(x))) * smooth(4.2, 5, z) * (1 - smooth(11.5, 12.3, z));
   h = lerp(h, 0.08 + 0.02 * fbm(x * 2, z * 2), path);
@@ -909,6 +939,11 @@ function groundTint(x, z) {
   const g = new THREE.PlaneGeometry(W, D, nx, nz);
   g.rotateX(-PI / 2);
   g.translate((BASE.x0 + BASE.x1) / 2, 0, (BASE.z0 + BASE.z1) / 2);
+  {
+    // 南北の割りは、庭と道（z 2〜20）を細かく、裏手の山を粗く
+    const P = g.attributes.position, U = g.attributes.uv, warp = (t) => (t < 0.3 ? lerp(BASE.z0, 2, t / 0.3) : t < 0.9 ? lerp(2, 20, (t - 0.3) / 0.6) : lerp(20, BASE.z1, (t - 0.9) / 0.1));
+    for (let i = 0; i < P.count; i++) { const z = warp((P.getZ(i) - BASE.z0) / D); P.setZ(i, z); U.setY(i, 1 - (z - BASE.z0) / D); }
+  }
   const p = g.attributes.position, col = new Float32Array(p.count * 3);
   for (let i = 0; i < p.count; i++) {
     const x = p.getX(i), z = p.getZ(i);
@@ -918,7 +953,45 @@ function groundTint(x, z) {
   }
   g.setAttribute('color', new THREE.BufferAttribute(col, 3));
   g.computeVertexNormals();
-  M.ground = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.93 }), { tri: texMottle, triScale: 0.35, triAmt: 0.18, sparkle: true, ice: true, key: 'ground' });
+  // 雪の面の跡：足跡・轍の刻み・除けた雪の塊・風の筋（0.5 が元の高さ。暗いほど深い）
+  const GW = 2048, GH = 1566, S = GW / W;
+  const texMarks = canvasTex(GW, GH, (c) => {
+    c.fillStyle = 'rgb(128,128,128)'; c.fillRect(0, 0, GW, GH);
+    c.scale(S, S); c.translate(-BASE.x0, -BASE.z0);   // ここから先は世界の x, z で描く
+    const dab = (x, z, rx, rz, a, v, al) => { c.fillStyle = `rgba(${v},${v},${v},${al})`; c.beginPath(); c.ellipse(x, z, rx, rz, a, 0, TAU); c.fill(); };
+    for (let i = 0; i < 5200; i++) dab(R(BASE.x0, BASE.x1), R(BASE.z0, BASE.z1), R(0.2, 1.1), R(0.04, 0.16), R(-0.25, 0.35), rnd() < 0.5 ? 100 : 158, R(0.05, 0.14));
+    // 道：踏み固めた雪の横筋と、タイヤの刻み
+    for (let i = 0; i < 900; i++) dab(R(BASE.x0, BASE.x1), R(12.4, 16.6), R(0.3, 2.2), R(0.01, 0.04), R(-0.02, 0.02), rnd() < 0.5 ? 92 : 165, R(0.1, 0.3));
+    for (const z0 of [13.5, 15.4]) for (const dz of [-0.13, 0.13]) for (let x = BASE.x0; x < BASE.x1; x += 0.13) {
+      const z = z0 + dz + 0.05 * Math.sin(x * 0.4); dab(x, z, 0.035, 0.1, dz > 0 ? 0.5 : -0.5, 70, 0.55 * smooth(-0.5, 0.3, fbm(x * 0.3, z0)));
+    }
+    // 土手：除けた雪の塊
+    for (const [z0, n] of [[11.3, 1100], [17.6, 1300]]) for (let i = 0; i < n; i++) {
+      const x = R(BASE.x0, BASE.x1), z = z0 + (R(-1, 1) + R(-1, 1)) * 0.45, k = R(0.05, 0.19); if (Math.abs(x) < 1.6 && z0 < 12) continue;
+      dab(x + 0.03, z + 0.03, k * 1.25, k * 1.1, 0, 84, 0.45); dab(x, z, k, k * 0.85, R(0, 3), 178, 0.6);
+    }
+    const foot = (x, z, a, k = 1, deep = 0.75) => {
+      c.save(); c.translate(x, z); c.rotate(a); c.scale(k, k);
+      dab(0, 0, 0.09, 0.185, 0, 170, 0.4 * deep); dab(0, -0.05, 0.052, 0.09, 0, 46, deep); dab(0, 0.09, 0.042, 0.05, 0, 40, deep); c.restore();
+    };
+    const trail = (pts, step, wide, k, deep) => {
+      let n = 0;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [ax, az] = pts[i], [bx, bz] = pts[i + 1], L = Math.hypot(bx - ax, bz - az), a = Math.atan2(bx - ax, -(bz - az));
+        for (let u = 0; u < L; u += step * R(0.9, 1.1)) { const s = n++ % 2 ? 1 : -1; foot(lerp(ax, bx, u / L) + Math.cos(a) * s * wide + R(-0.03, 0.03), lerp(az, bz, u / L) + Math.sin(a) * s * wide, a + s * 0.12 + R(-0.1, 0.1), k, deep); }
+      }
+    };
+    // 玄関までの道は何度も踏まれている。庭へは、雪かきの人と、雪だるまを作った子と、猫
+    for (let i = 0; i < 9; i++) { const o = R(-0.7, 0.7), o2 = R(-0.5, 0.5); trail(i % 2 ? [[o, 12.2], [o2, 8.5], [o2 * 0.7, 4.9]] : [[o2 * 0.7, 4.9], [o2, 8.5], [o, 12.2]], 0.56, 0.1, 1, R(0.35, 0.7)); }
+    trail([[-0.9, 8.4], [-2.4, 7.6], [-3.4, 8.0], [-4.3, 7.5], [-4.3, 6.4], [-3.4, 6.1], [-2.3, 6.7], [-1.0, 7.9]], 0.4, 0.08, 0.78, 0.8);
+    trail([[-1.0, 6.6], [-3.0, 5.6], [-5.6, 6.0]], 0.56, 0.11, 1.05, 0.85);
+    trail([[1.2, 12.0], [5.0, 11.2], [9.6, 10.8], [12.6, 10.9]], 0.56, 0.11, 1, 0.7); trail([[12.2, 11.4], [6.0, 11.6], [1.0, 11.6]], 0.56, 0.11, 1, 0.6);
+    trail([[-13, 5.5], [-10.5, 7.8], [-7.5, 8.2], [-4.6, 9.2], [-1.6, 9.9], [2.8, 8.6], [5.0, 6.8], [9.0, 7.4]], 0.17, 0.035, 0.26, 1);
+    trail([[-20, 17.4], [-19.4, 19.0], [-18.4, 20.2]], 0.55, 0.11, 1, 0.8);
+    // 雪かきの跡（四角くえぐれた筋）
+    for (let i = 0; i < 16; i++) { c.save(); c.translate(-5.9 + (i % 8) * 0.34 + R(-0.03, 0.03), 7.1 + Math.floor(i / 8) * 0.6 + R(-0.08, 0.08)); c.rotate(R(-0.08, 0.08)); c.fillStyle = 'rgba(62,62,62,0.55)'; c.fillRect(-0.14, -0.27, 0.27, 0.52); c.fillStyle = 'rgba(190,190,190,0.5)'; c.fillRect(-0.16, -0.31, 0.31, 0.05); c.restore(); }
+  }, { linear: true, clamp: true });
+  M.ground = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.93, bumpMap: texMarks, bumpScale: 0.22 }), { marks: true, tri: texMottle, triScale: 0.35, triAmt: 0.18, sparkle: true, ice: true, key: 'ground' });
   const ground = new THREE.Mesh(g, M.ground);
   ground.receiveShadow = true;
   scene.add(ground);
@@ -1073,9 +1146,9 @@ function plant(x, y, z, kind = 0, k = 1) {
   }
   for (let i = 0; i < 34; i++) {
     const a = R(0, TAU), e = R(0.05, 1.35), rr = R(0.06, 0.16) * k, px = x + Math.cos(a) * Math.cos(e) * rr, py = y + (0.14 + Math.sin(e) * 0.17 * R(0.6, 1)) * k, pz = z + Math.sin(a) * Math.cos(e) * rr;
-    B.add('plain', GEO.sphLo, jitter(kind === 2 ? 0x3c6238 : 0x355c34, 0.07), px, py, pz, 0.07 * k, 0.012 * k, 0.05 * k, R(-0.5, 0.3), -a, R(-0.4, 0.5));
+    B.add('plain', GEO.leaf, jitter(kind === 2 ? 0x3c6238 : 0x355c34, 0.07), px, py, pz, 0.07 * k, 0.012 * k, 0.05 * k, R(-0.5, 0.3), -a, R(-0.4, 0.5));
     if (i % 5 === 0) B.tube('plain', 0x4a5a30, 0.004, V3(x, y + 0.1 * k, z), V3(px, py, pz));
-    if (kind === 2 && i % 4 === 0) for (let j = 0; j < 4; j++) B.sphere('plain', jitter(0xc0342c, 0.05), 0.013 * k, 0.011 * k, 0.013 * k, px + R(-0.02, 0.02), y + R(0.3, 0.36) * k, pz + R(-0.02, 0.02), GEO.sphLo);
+    if (kind === 2 && i % 4 === 0) for (let j = 0; j < 4; j++) B.sphere('plain', jitter(0xc0342c, 0.05), 0.013 * k, 0.011 * k, 0.013 * k, px + R(-0.02, 0.02), y + R(0.3, 0.36) * k, pz + R(-0.02, 0.02), GEO.leaf);
   }
 }
 // 長靴の片方（つま先が +z）
@@ -1227,10 +1300,10 @@ roofSlope(RX0, RX1, MAIN, -1, MAIN.z0 - 0.6);
 roofSlope(RX0, GBL.x0, MAIN, 1, MAIN.z1 + 0.6, { snow: 0.35 });
 roofSlope(GBL.x1, RX1, MAIN, 1, MAIN.z1 + 0.6);
 roofSlope(GBL.x0, GBL.x1, MAIN, 1, MAIN.z1, { eave: false, snow: 0 });
-// 妻の後ろの雪は左右の面の雪に重ねて、継ぎ目に溝ができないようにする（谷に雪が溜まる）
+// 南の面の上のほうは、端から端まで一枚の雪で覆う（左右の面と妻の後ろの継ぎ目を隠し、軒の近くに雪の段ができる）
 {
   const ang = Math.atan(MAIN.slope), z1 = 3.6, run = z1 - MAIN.ridgeZ, L = Math.hypot(run, run * MAIN.slope);
-  B.at((GBL.x0 + GBL.x1) / 2, MAIN.ridgeY - MAIN.slope * run / 2 + 0.1 + 0.08, (MAIN.ridgeZ + z1) / 2, 0, () => B.snow(GBL.x1 - RX0 + 0.45, L, 0.7, (RX0 - 0.1 - GBL.x0) / 2 + 0.175, 0.06, 0), ang);
+  B.at((GBL.x0 + GBL.x1) / 2, MAIN.ridgeY - MAIN.slope * run / 2 + 0.1 + 0.08, (MAIN.ridgeZ + z1) / 2, 0, () => B.snow(RX1 - RX0 + 0.26, L, 0.82, (RX0 + RX1 - GBL.x0 - GBL.x1) / 2, 0.06, 0), ang);
 }
 ridgeCap(RX0, RX1, MAIN);
 // 西の棟：低い切妻（東の端は本館の妻壁に突き当たる）
@@ -2245,8 +2318,8 @@ function streetLamp(x, z, ry, h = 5.2) {
     B.snowC(0, h + 0.02, 0, 0.26, 0.12, 0.26);
   });
   const lp = new THREE.Vector3(x + Math.sin(ry) * 0.95, y0 + h - 0.36, z + Math.cos(ry) * 0.95);
-  addLight(0xffa04a, 30, 13, lp.x, lp.y + 0.02, lp.z, 0, 0, { shadow: z < 15 });
-  halo(lp.x, lp.y, lp.z, 1.6, [1.0, 0.62, 0.3]);
+  addLight(0xffb45c, 28, 13, lp.x, lp.y + 0.02, lp.z, 0, 0, { shadow: z < 15 });
+  halo(lp.x, lp.y, lp.z, 1.6, [1.0, 0.68, 0.36]);
   BEAMS.push({ p: lp.clone(), h: lp.y - groundH(lp.x, lp.z), r: 2.2, color: [1.0, 0.66, 0.34], k: QUALITY ? 0.1 : 0.2 });
   SNOW_LIGHTS.push({ p: lp, c: [1.0, 0.66, 0.35], r: 4.5 });
   return lp;
@@ -2431,7 +2504,7 @@ useRng(641);
   const smx = -3.6, smz = 7.0, smy = groundH(smx, smz) - 0.12;
   B.sphere('snow', SNOW_COL, 0.55, 0.5, 0.55, smx, smy + 0.45, smz);
   B.sphere('snow', SNOW_COL, 0.38, 0.36, 0.38, smx, smy + 1.18, smz);
-  B.cyl('metal', 0x2a5a9a, 0.17, 0.26, smx, smy + 1.62, smz, -0.2, 0, 0.15);
+  B.geo('metal', 0x2a5a9a, taper(0.2, 0.15, 0.26), smx, smy + 1.6, smz, -0.12, 0, 0.12); B.geo('metal', 0x2a5a9a, new THREE.TorusGeometry(0.2, 0.012, 6, 24), smx + 0.015, smy + 1.475, smz + 0.015, PI / 2 - 0.12, 0.12); B.snowC(smx - 0.02, smy + 1.75, smz - 0.02, 0.26, 0.1, 0.26);
   for (const s of [-1, 1]) B.sphere('plain', 0x111111, 0.035, 0.035, 0.035, smx + s * 0.12, smy + 1.25, smz + 0.33);
   B.add('plain', GEO.cone, 0xd0601a, smx, smy + 1.17, smz + 0.42, 0.06, 0.18, 0.06, PI / 2, 0, 0);
   for (const s of [-1, 1]) B.tube('wood', 0x3a2a1a, 0.018, new THREE.Vector3(smx + s * 0.3, smy + 1.05, smz), new THREE.Vector3(smx + s * 0.85, smy + 1.4, smz + 0.1));
@@ -2644,7 +2717,7 @@ B.at(STACK.x0, 0, 5.3, -PI / 2, () => B.geo('rakusetsu', 0xffffff, GEO_RAKU, 0, 
 B.at(-5.45, 0, WING.z1, 0, () => B.geo('rakusetsu', 0xffffff, GEO_RAKU, 0, 2.55, 0.012));
 
 // 民家の窓：障子に映る影、カーテン半分、テレビの青
-const texHouseWin = textTex(512, 128, (g, w, h) => {
+const texHouseWin = textTex(640, 128, (g, w, h) => {
   // 0: 障子とこたつの影
   g.fillStyle = '#ffd9a0'; g.fillRect(0, 0, 128, 128);
   g.strokeStyle = 'rgba(80,50,20,0.55)'; g.lineWidth = 3;
@@ -2662,12 +2735,15 @@ const texHouseWin = textTex(512, 128, (g, w, h) => {
   // 3: 台所の湯気でくもった窓
   g.fillStyle = '#ffe2b0'; g.fillRect(384, 0, 128, 128);
   for (let k = 0; k < 120; k++) { g.fillStyle = `rgba(255,255,255,${R(0.05, 0.2)})`; g.beginPath(); g.arc(384 + R(0, 128), R(0, 128), R(2, 9), 0, TAU); g.fill(); }
+  // 4: 商店のガラス戸（棚に瓶と箱）
+  g.fillStyle = '#ffdc9c'; g.fillRect(512, 0, 128, 128);
+  for (let j = 0; j < 4; j++) { g.fillStyle = 'rgba(70,42,18,0.8)'; g.fillRect(516, 32 + j * 26, 120, 3); for (let k = 0; k < 14; k++) { g.fillStyle = pick(['#7a2a20', '#2a5a3a', '#3a4a7a', '#8a5a20', '#4a2a1a']); const bh = R(9, 20); g.fillRect(518 + k * 8.4, 32 + j * 26 - bh, R(4, 7), bh); } }
 });
-const houseWinMats = [0, 1, 2, 3].map(() => new THREE.MeshBasicMaterial({ map: texHouseWin, color: new THREE.Color(2.6, 2.6, 2.6) }));
+const houseWinMats = [0, 1, 2, 3, 4].map(() => new THREE.MeshBasicMaterial({ map: texHouseWin, color: new THREE.Color(1.8, 1.8, 1.8) }));
 const houseWins = [];
 function houseWindow(kind, x, y, z, w, h, ry = 0) {
   const g = new THREE.PlaneGeometry(w, h);
-  const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setX(i, (kind + uv.getX(i)) / 4);
+  const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setX(i, (kind + uv.getX(i)) / 5);
   const m = new THREE.Mesh(g, houseWinMats[kind]); m.position.set(x, y, z); m.rotation.y = ry; scene.add(m);
   houseWins.push({ m, kind });
   B.at(x, y, z, ry, () => { B.box('wood', 0x2a2420, w + 0.1, 0.05, 0.05, 0, 0, 0.02); B.box('wood', 0x2a2420, 0.05, h, 0.05, 0, 0, 0.02); });
@@ -2689,13 +2765,89 @@ function houseWindow(kind, x, y, z, w, h, ry = 0) {
   B.block('plain', 0xc0302a, 0.26, 0.38, 0.36, hx + 2.2, groundH(hx + 2.2, hz - 2.5) - 0.15, hz - 2.4);
   B.block('plain', 0x2a5aa8, 0.26, 0.38, 0.36, hx + 2.55, groundH(hx + 2.55, hz - 2.5) - 0.15, hz - 2.4, 0.2);
 }
+// 道の先の町並み：切妻の家。正面（+z）に玄関と窓、窓明かりは雪に落ちる。wins は [種類, u, 高さ, 幅, 丈, 面 'f' 'l' 'r']
+const TOWN_GLOW = [];
+function townHouse(x, z, w, d, h, ry, o) {
+  const y = groundH(x, z) - 0.25, c = Math.cos(ry), s = Math.sin(ry), at = (a, b) => [x + a * c + b * s, z - a * s + b * c];
+  const sl = 0.62, run = d / 2 + 0.6, rise = run * sl, top = h + 0.6 * sl - 0.04, L = Math.hypot(run, rise);
+  B.at(x, y, z, ry, () => {
+    B.withGrime(0.5, () => {
+      B.block('siding', o.wall, w, top, d, 0, 0, 0);
+      const sh = new THREE.Shape(); sh.moveTo(-d / 2, 0); sh.lineTo(d / 2, 0); sh.lineTo(0, d / 2 * sl); sh.lineTo(-d / 2, 0);
+      B.geo('siding', o.wall, new THREE.ExtrudeGeometry(sh, { depth: w, bevelEnabled: false }), -w / 2, top, 0, 0, PI / 2);
+    });
+    B.block('plain', 0x8a8780, w + 0.08, 0.42, d + 0.08, 0, 0, 0);
+    for (const a of [-1, 1]) for (const b of [-1, 1]) B.block('wood', 0x33251b, 0.15, top, 0.15, a * w / 2, 0, b * d / 2);
+    B.box('wood', 0x33251b, w + 0.04, 0.1, 0.04, 0, h * 0.62, d / 2 + 0.01);
+    for (const a of [-1, 1]) B.at(0, h + rise / 2 + 0.05, a * run / 2, 0, () => {
+      B.box('metal', o.roof, w + 1.1, 0.1, L + 0.08, 0, 0, 0); B.box('wood', 0x33251b, w + 1.12, 0.18, 0.05, 0, -0.08, a * L / 2); B.snow(w + 1.3, L + 0.2, 0.78, 0, 0.04, a * 0.08);
+    }, a * Math.atan(sl));
+    B.snowC(0, h + rise + 0.62, 0, w + 1.2, 0.5, 1.2);
+    for (const a of [-1, 1]) B.at(0, h - 0.02, a * (run + 0.02), 0, () => icicleRow(-w / 2 - 0.4, w / 2 + 0.4, 0, 0, 0.6, 0.14));
+    // 玄関：引き戸と、小さな庇と、丸い門灯
+    if (o.door !== undefined) B.at(o.door, 0.3, d / 2, 0, () => {
+      B.block('wood', 0x4a3426, 1.7, 2.05, 0.08, 0, 0, 0.02); for (const a of [-0.4, 0.4]) B.box('glow', [0.95, 0.6, 0.28], 0.6, 1.1, 0.02, a, 1.25, 0.06);
+      for (const a of [-0.8, -0.4, 0, 0.4, 0.8]) B.box('wood', 0x33251b, 0.05, 2.0, 0.05, a, 1.0, 0.07); for (const b of [0.7, 1.05, 1.45, 1.8]) B.box('wood', 0x33251b, 1.6, 0.035, 0.05, 0, b, 0.07);
+      B.box('metal', o.roof, 2.3, 0.07, 1.0, 0, 2.3, 0.45, 0, 0.18); B.at(0, 2.33, 0.45, 0, () => B.snow(2.4, 1.1, 0.42, 0, 0, 0), 0.18); B.sphere('glow', [4.2, 2.7, 1.2], 0.07, 0.07, 0.07, 1.05, 1.85, 0.16);
+    });
+    if (o.pipe !== undefined) { B.cyl('metal', 0x55585e, 0.09, 1.9, o.pipe, h + rise + 0.7, -0.7); B.add('metal', GEO.cone, 0x44474c, o.pipe, h + rise + 1.75, -0.7, 0.42, 0.16, 0.42); B.snowC(o.pipe, h + rise + 1.85, -0.7, 0.34, 0.12, 0.34); }
+  });
+  if (o.door !== undefined) { const [a, b] = at(o.door + 1.05, d / 2 + 0.3); halo(a, y + 2.15, b, 1.1, [1.0, 0.66, 0.34]); const [e, f] = at(o.door, d / 2 + 0.5); TOWN_GLOW.push([e, f, s, c, 1.7, 2.6, [0.4, 0.24, 0.1]]); }
+  for (const [k, u, v, ww, hh, side] of o.wins) {
+    const t = side === 'l' ? ry - PI / 2 : side === 'r' ? ry + PI / 2 : ry, [a, b] = side === 'l' ? at(-w / 2 - 0.015, u) : side === 'r' ? at(w / 2 + 0.015, u) : at(u, d / 2 + 0.015);
+    houseWindow(k, a, y + v, b, ww, hh, t); halo(a + Math.sin(t) * 0.25, y + v, b + Math.cos(t) * 0.25, 1.1, [0.7, 0.42, 0.18]);
+    B.at(a, y + v, b, t, () => { B.box('wood', 0x2a2420, ww + 0.16, 0.07, 0.12, 0, -hh / 2 - 0.03, 0.05); B.snowC(0, -hh / 2 + 0.06, 0.07, ww + 0.1, 0.12, 0.12); for (const q of [-1, 1]) B.box('wood', 0x2a2420, 0.07, hh + 0.1, 0.07, q * (ww / 2 + 0.03), 0, 0.03); });
+    TOWN_GLOW.push([a + Math.sin(t) * 0.4, b + Math.cos(t) * 0.4, Math.sin(t), Math.cos(t), ww * 1.2, 2.6, [0.5, 0.29, 0.11]]);
+  }
+}
+useRng(663);
+townHouse(24.3, 6.7, 5.8, 4.4, 2.9, 0, { wall: 0x5c4837, roof: 0x4a3230, door: 1.7, pipe: -1.6, wins: [[0, -1.5, 1.75, 1.9, 1.0, 'f'], [3, 0.4, 1.75, 0.8, 0.7, 'l']] });
+townHouse(31.0, 6.0, 4.2, 3.6, 2.7, 0.06, { wall: 0x4c4a46, roof: 0x2f3a46, door: -1.0, wins: [[1, 0.95, 1.7, 1.1, 0.9, 'f'], [2, 0.2, 1.7, 0.7, 0.6, 'l']] });
+townHouse(28.0, 22.3, 6.4, 4.0, 3.0, PI, { wall: 0x64503c, roof: 0x3a3d44, pipe: 2.0, wins: [[4, -1.45, 1.3, 2.3, 1.7, 'f'], [4, 1.15, 1.3, 2.3, 1.7, 'f'], [0, 0.2, 1.7, 0.9, 0.8, 'r']] });
+{
+  // 角の商店：庇と看板、たばこの小看板、伏せたビール箱
+  const sx = 28.0, sz = 22.3 - 2.0, sy = groundH(28, 22.3) - 0.25;
+  const tex = textTex(768, 128, (g, w, h) => { g.fillStyle = '#d8c8a0'; g.fillRect(0, 0, w, h); g.strokeStyle = '#7a2a20'; g.lineWidth = 6; g.strokeRect(8, 8, w - 16, h - 16); g.fillStyle = '#2a1c14'; g.font = `800 76px ${SERIF}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('丸山商店', w / 2, h / 2 + 4); g.fillStyle = '#8a2a20'; g.font = `700 34px ${SERIF}`; g.fillText('酒', 90, h / 2); g.fillText('米', 145, h / 2); g.fillText('雑貨', 655, h / 2); });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 0.76), new THREE.MeshBasicMaterial({ map: tex, color: new THREE.Color(0.75, 0.62, 0.46) })); m.position.set(sx, sy + 2.95, sz - 0.86); m.rotation.y = PI; scene.add(m);
+  B.at(sx, sy, sz, PI, () => {
+    B.box('wood', 0x33251b, 4.75, 0.9, 0.08, 0, 2.95, 0.8); B.snowC(0, 3.46, 0.78, 4.8, 0.24, 0.3); B.box('metal', 0x7a3a2c, 5.6, 0.06, 1.0, 0, 2.42, 0.48, 0, 0.16);
+    for (const a of [-1.4, 1.4]) { B.tube('metal', 0x2a2b2e, 0.015, V3(a, 3.4, 0.8), V3(a, 3.62, 1.25)); B.add('metal', GEO.cone, 0x2f4a3a, a, 3.58, 1.27, 0.26, 0.12, 0.26); B.sphere('glow', [4, 2.6, 1.2], 0.035, 0.04, 0.035, a, 3.51, 1.27); }
+    B.at(2.95, 1.9, 0.35, PI / 2, () => { B.box('glow', [1.3, 0.16, 0.1], 0.5, 0.62, 0.1, 0, 0, 0); B.box('glow', [1.5, 1.4, 1.2], 0.36, 0.1, 0.11, 0, 0.12, 0); B.box('glow', [1.5, 1.4, 1.2], 0.36, 0.05, 0.11, 0, -0.08, 0); });
+    for (const [a, b, q, col] of [[-2.9, 0.42, 0, 0xb08a20], [-2.9, 0.72, 0, 0xb08a20], [-2.45, 0.42, 0.2, 0xa83020]]) { B.block('plain', col, 0.4, 0.3, 0.3, a, b, 0.5, q); }
+    B.snowC(-2.9, 1.08, 0.5, 0.42, 0.16, 0.32); B.snowC(-2.45, 0.78, 0.5, 0.42, 0.14, 0.32);
+  });
+  for (const a of [-1.4, 1.4]) halo(sx - a, sy + 3.5, sz - 1.3, 0.9, [1.0, 0.68, 0.36]);
+  halo(sx - 2.95, sy + 1.95, sz - 0.4, 0.8, [0.8, 0.14, 0.08]);
+}
+{
+  // 火の見櫓：四本の脚がすぼまって立ち、見張り台に半鐘。町でいちばん高い
+  const tx = 18.4, tz = 7.4, ty = groundH(18.4, 7.4) - 0.3, H = 8.2, col = 0x4a3a34, leg = (k, t) => { const a = PI / 4 + k * PI / 2, q = lerp(1.05, 0.42, t); return V3(tx + Math.cos(a) * q, ty + H * t, tz + Math.sin(a) * q); };
+  for (let k = 0; k < 4; k++) {
+    B.tube('metal', col, 0.045, leg(k, 0), leg(k, 1));
+    for (let i = 0; i < 6; i++) { const a = i / 6, b = (i + 1) / 6; B.tube('metal', col, 0.02, leg(k, b), leg(k + 1, b)); B.tube('metal', col, 0.013, leg(k, a), leg(k + 1, b)); B.tube('metal', col, 0.013, leg(k + 1, a), leg(k, b)); B.tube('snow', SNOW_COL, 0.022, leg(k, b).add(V3(0, 0.03, 0)), leg(k + 1, b).add(V3(0, 0.03, 0))); }
+  }
+  B.at(tx, ty + H, tz, 0, () => {
+    B.cyl('metal', col, 0.85, 0.07, 0, 0, 0); B.snowC(0, 0.12, 0, 1.5, 0.2, 1.5); B.geo('metal', col, new THREE.TorusGeometry(0.84, 0.02, 6, 28), 0, 0.85, 0, PI / 2); B.geo('metal', col, new THREE.TorusGeometry(0.84, 0.014, 6, 28), 0, 0.5, 0, PI / 2);
+    for (let i = 0; i < 12; i++) { const a = i / 12 * TAU; B.tube('metal', col, 0.012, V3(Math.cos(a) * 0.84, 0, Math.sin(a) * 0.84), V3(Math.cos(a) * 0.84, 0.85, Math.sin(a) * 0.84)); }
+    for (let k = 0; k < 4; k++) { const a = PI / 4 + k * PI / 2; B.tube('metal', col, 0.03, V3(Math.cos(a) * 0.42, 0, Math.sin(a) * 0.42), V3(Math.cos(a) * 0.42, 1.95, Math.sin(a) * 0.42)); }
+    B.add('metal', GEO.cone, 0x5a3a30, 0, 2.25, 0, 1.9, 0.7, 1.9); B.add('snow', GEO.cone, SNOW_COL, 0, 2.5, 0, 1.95, 0.8, 1.95);
+    B.geo('metal', 0x6a5a3a, lathe([[0, 0.34], [0.1, 0.32], [0.14, 0.2], [0.17, 0]]), 0, 1.45, 0); B.tube('metal', 0x2a2a2a, 0.01, V3(0, 1.78, 0), V3(0, 1.95, 0));
+  });
+  for (let i = 0; i < 24; i++) B.box('metal', col, 0.4, 0.02, 0.02, tx, ty + 0.4 + i * 0.33, tz + lerp(0.76, 0.32, (0.4 + i * 0.33) / H));
+  for (const a of [-1, 1]) B.tube('metal', col, 0.016, V3(tx + a * 0.2, ty, tz + 0.79), V3(tx + a * 0.2, ty + H, tz + 0.31));
+  // 消火栓の標識：雪に埋もれても場所がわかるように、背が高い
+  const px = 17.2, pz = 11.2, py = groundH(px, pz) - 0.2;
+  B.cyl('metal', 0xb0302a, 0.035, 3.3, px, py + 1.65, pz); B.snowC(px, py + 3.36, pz, 0.14, 0.12, 0.14);
+  const sign = new THREE.Mesh(new THREE.CircleGeometry(0.34, 32), patch(new THREE.MeshStandardMaterial({ map: textTex(256, 256, (g) => { g.fillStyle = '#b02420'; g.fillRect(0, 0, 256, 256); g.strokeStyle = '#eee'; g.lineWidth = 10; g.beginPath(); g.arc(128, 128, 114, 0, TAU); g.stroke(); g.fillStyle = '#f2eee4'; g.font = `800 66px ${SERIF}`; g.textAlign = 'center'; g.textBaseline = 'middle'; ['消', '火', '栓'].forEach((t, i) => g.fillText(t, 128, 66 + i * 64)); }), roughness: 0.5, side: THREE.DoubleSide }), { key: 'hydrant' }));
+  sign.position.set(px - 0.045, py + 2.75, pz); sign.rotation.y = -PI / 2 + 0.25; scene.add(sign);
+}
 // 民家の窓は時刻で点いたり消えたりする（テレビはちらつく）
 function updateHouseWindows(T) {
   for (const w of houseWins) {
-    let k = 2.6;
-    if (w.kind === 2) k = 1.6 + 0.6 * Math.sin(T * 9) * Math.sin(T * 3.1) + 0.3 * Math.sin(T * 23);
-    if (w.kind === 3) k = Math.sin(T * 0.011 + 1) > -0.6 ? 2.4 : 0.15;   // 台所はときどき消える
-    if (w.kind === 1) k = Math.sin(T * 0.007 + 4) > -0.75 ? 2.6 : 0.12;
+    let k = 1.8;
+    if (w.kind === 2) k = 1.3 + 0.5 * Math.sin(T * 9) * Math.sin(T * 3.1) + 0.3 * Math.sin(T * 23);
+    if (w.kind === 3) k = Math.sin(T * 0.011 + 1) > -0.6 ? 1.7 : 0.15;   // 台所はときどき消える
+    if (w.kind === 1) k = Math.sin(T * 0.007 + 4) > -0.75 ? 1.8 : 0.12;
     w.m.material.color.setScalar(k);
   }
 }
@@ -2713,30 +2865,54 @@ for (const [x, z] of [[-12.2, -4.6], [-12.2, -2.4], [-16.9, -1.8], [-14.5, -0.6]
 
 // 木：雪をかぶった杉と、葉を落とした広葉樹
 useRng(671);
-function cedar(x, z, H) {
-  const y = groundH(x, z) - 0.3;
-  B.cyl('wood', 0x3a2a20, 0.08 + H * 0.012, H * 0.9, x, y + H * 0.45, z, 0, 0, 0, GEO.cyl6);
-  const layers = Math.round(5 + H / 3);
-  for (let i = 0; i < layers; i++) {
-    const t = i / layers, ly = y + H * (0.25 + 0.72 * t), r = (1 - t) * H * 0.2 + 0.25, lh = H * 0.24;
-    B.add('plain', GEO.cone, jitter(0x1e3a2c, 0.05), x + R(-0.1, 0.1), ly, z + R(-0.1, 0.1), r * 2, lh, r * 2, 0, R(0, 6), 0);
-    B.add('snow', GEO.cone, SNOW_COL, x + R(-0.12, 0.12), ly + lh * 0.18, z + R(-0.12, 0.12), r * 1.55, lh * 0.62, r * 1.55, 0, R(0, 6), 0);
-  }
-}
-function bareTree(x, z, H) {
-  const y = groundH(x, z) - 0.2;
-  const branch = (p, dir, len, r, depth) => {
-    const q = p.clone().addScaledVector(dir, len);
-    B.tube('wood', 0x3a3028, r, p, q, GEO.cyl6);
-    if (depth > 0 && dir.y > 0.2 && r > 0.02) B.tube('snow', SNOW_COL, r * 0.9, p.clone().add(new THREE.Vector3(0, r * 0.9, 0)), q.clone().add(new THREE.Vector3(0, r * 0.9, 0)), GEO.cyl6);
-    if (depth === 0) return;
-    const n = depth > 2 ? 2 : 3;
-    for (let i = 0; i < n; i++) {
-      const d = dir.clone().add(new THREE.Vector3(R(-0.8, 0.8), R(0.1, 0.6), R(-0.8, 0.8))).normalize();
-      branch(q, d, len * R(0.55, 0.75), r * 0.62, depth - 1);
+// 杉の枝 1 本：先へ垂れる屋根形の葉の束（長さ 1、+z へ伸びる）と、その上の雪
+const [CEDAR_LEAF, CEDAR_SNOW, CEDAR_LEAF_FAR, CEDAR_SNOW_FAR] = (() => {
+  const make = (snow, far) => {
+    const pos = [], idx = [];
+    for (const side of snow ? [1] : [1, -1]) {
+      const o = pos.length / 3, lo = far || side < 0, wd = lo ? [0.16, 0.29, 0] : [0.1, 0.3, 0.27, 0.19, 0], N = lo ? 2 : 4;
+      for (let i = 0; i <= N; i++) {
+        const t = i / N, u = snow ? 0.06 + t * 0.88 : t, w = wd[i] * (snow ? 0.74 : 1), y = -0.4 * u ** 1.7, jag = i % 2 ? -0.05 : 0;
+        for (const k of [-1, 0, 1]) pos.push(k * w, y + (k ? -0.09 * (wd[i] / 0.3) + jag * (snow ? 0.5 : 1) : 0.04) + (snow ? (k ? 0.035 : 0.075) : side < 0 ? -0.02 : 0), u - (k && i % 2 ? 0.05 : 0));
+      }
+      for (let i = 0; i < N; i++) for (let k = 0; k < 2; k++) { const a = o + i * 3 + k, b = a + 1, c = a + 3, d = a + 4; if (side > 0) idx.push(a, c, b, b, c, d); else idx.push(a, b, c, b, d, c); }
     }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals(); return g;
   };
-  branch(new THREE.Vector3(x, y, z), new THREE.Vector3(0, 1, 0), H * 0.35, 0.12 + H * 0.01, 4);
+  return [make(false), make(true), make(false, true), make(true, true)];
+})();
+function cedar(x, z, H) {
+  const y = groundH(x, z) - 0.3, far = z < -10, layers = Math.round((far ? 6 : 8) + H * (far ? 0.35 : 0.6));
+  B.geo('wood', 0x3a2a20, taper(0.09 + H * 0.016, 0.03, H * 0.95, 7), x, y + H * 0.475, z);
+  B.add('plain', GEO.cone, 0x1a3326, x, y + H * 0.58, z, H * 0.13, H * 0.8, H * 0.13);
+  for (let i = 0; i < layers; i++) {
+    const t = i / (layers - 1), r = (1 - t) ** 0.85 * H * 0.2 + 0.24, ly = y + H * (0.15 + 0.8 * t), n = t > 0.75 ? 5 : far ? 6 : 8, tw = R(0, TAU);
+    for (let k = 0; k < n; k++) {
+      const a = tw + (k + R(-0.25, 0.25)) / n * TAU, L = r * R(0.82, 1.18), dy = R(-0.03, 0.03) * H, tilt = R(0.02, 0.22) - t * 0.1, wide = L * (8 / n) * 0.95;
+      B.add('plain', far ? CEDAR_LEAF_FAR : CEDAR_LEAF, jitter(0x1f3d2e, 0.06), x, ly + dy, z, wide, L, L, tilt, a, 0);
+      if (rnd() < 0.9) B.add('snow', far ? CEDAR_SNOW_FAR : CEDAR_SNOW, SNOW_COL, x, ly + dy, z, wide, L, L, tilt, a, 0);
+    }
+  }
+  B.add('snow', GEO.cone, SNOW_COL, x, y + H * 0.985, z, 0.16, 0.4, 0.16);
+}
+// 葉を落とした広葉樹：節ごとに少しずつ曲がり、細くなりながら分かれる
+function bareTree(x, z, H) {
+  const y = groundH(x, z) - 0.2, up = V3(0, 1, 0);
+  const branch = (p0, dir, len, r0, depth) => {
+    let p = p0.clone(), d = dir.clone(), rr = r0; const seg = depth > 1 ? 3 : 2;
+    for (let j = 0; j < seg; j++) {
+      d.add(V3(R(-0.2, 0.2), R(-0.04, 0.16), R(-0.2, 0.2))).normalize();
+      const q = p.clone().addScaledVector(d, len / seg), e = q.clone().addScaledVector(d, rr * 0.4);
+      B.tube('wood', 0x3a3028, rr, p, e, GEO.cyl6);
+      if (d.y < 0.93 && rr > 0.012) { const o = V3(0, rr * 0.75, 0); B.tube('snow', SNOW_COL, rr * 0.72, p.clone().add(o), e.clone().add(o), GEO.cyl6); }
+      if (depth > 0 && j < seg - 1 && rnd() < 0.55) branch(q, d.clone().add(V3(R(-1, 1), R(0.1, 0.5), R(-1, 1))).normalize(), len * R(0.4, 0.6), rr * 0.5, depth - 1);
+      p = q; rr *= 0.86;
+    }
+    if (depth === 0) return;
+    const a0 = R(0, TAU);
+    for (let i = 0; i < 2; i++) { const a = a0 + i * PI + R(-0.5, 0.5), k = R(0.45, 0.85); branch(p, d.clone().add(V3(Math.cos(a) * k, 0.18, Math.sin(a) * k)).normalize(), len * R(0.66, 0.84), rr * 0.74, depth - 1); }
+  };
+  branch(V3(x, y, z), up, H * 0.3, 0.06 + H * 0.012, 4);
 }
 {
   const spots = [];
@@ -2746,6 +2922,7 @@ function bareTree(x, z, H) {
     if (z > 8 && z < 20) return false;
     if (inRect(x, z, -24, -15, 20, 25.5, r)) return false;
     if (inRect(x, z, 15.5, 20.5, 20.5, 24.5, r)) return false;
+    if (inRect(x, z, 18, 34, 3.8, 9.6, r)) return false;
     if (Math.abs(x) > BASE.x1 - 1.2 || Math.abs(z) > BASE.z1 - 1.2) return false;
     return spots.every(([sx, sz, sr]) => Math.hypot(sx - x, sz - z) > (sr + r) * 0.8);
   };
@@ -2756,7 +2933,7 @@ function bareTree(x, z, H) {
     if (!ok(x, z, H * 0.2)) continue;
     spots.push([x, z, H * 0.2]); cedar(x, z, H);
   }
-  for (const [x, z, H] of [[-9, 7.5, 6], [11, 5.5, 7], [-26, 4, 7.5], [27, 3, 6.5], [-28, 23, 6], [28, 22.5, 7], [4.5, 22, 5.5]]) bareTree(x, z, H);
+  for (const [x, z, H] of [[-9, 7.5, 6], [11, 5.5, 7], [-26, 4, 7.5], [29.2, 1.6, 6.5], [-28, 23, 6], [22.4, 24.4, 6], [4.5, 22, 5.5]]) bareTree(x, z, H);
 }
 
 // ============================================================
@@ -3337,6 +3514,7 @@ for (const b of BEAMS) {
   }
   patchAt(0.05, MAIN.z1 + 1.2, 0, 1, 2.0, 3.0, [0.4, 0.46, 0.52]);   // 蛍光灯の青白い明かり
   patchAt(15.3, 10.75, 0, 1, 1.2, 2.2, [0.25, 0.3, 0.42]);
+  for (const a of TOWN_GLOW) patchAt(...a);
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
@@ -3846,7 +4024,7 @@ const VIEWS = [
   { no: '一', name: '全景', text: '雪に降り籠められた町の図書館。道の向こうから、日に数本のバスがやって来る。',
     pos: [-9, 7.5, 24], tgt: [1.2, 1.7, 2.0], fov: 34, ap: 3.2, fog: 0.013, fogCol: 0x1b2a49, exp: 1.12, mode: 'orbit', bloom: 0.85, scatter: 0.009 },
   { no: '二', name: '雪の夜道', text: '街灯の下だけ、雪が光って見える。道の先で自販機の明かりがにじむ。',
-    pos: [-13, 1.9, 14.6], tgt: [6, 1.9, 9.5], fov: 42, ap: 4, focus: 14, fog: 0.026, fogCol: 0x1c2b4a, exp: 1.15, mode: 'look', bloom: 1.0, scatter: 0.01 },
+    pos: [-13, 1.9, 14.6], tgt: [6, 1.9, 9.5], fov: 42, ap: 3.4, focus: 15, fog: 0.021, fogCol: 0x1c2b4a, exp: 1.15, mode: 'look', bloom: 1.0, scatter: 0.01 },
   { no: '三', name: '玄関', text: '庇の下で、古い蛍光灯がときどきまたたく。縦看板の文字は、先代の館長が書いたもの。',
     pos: [0.35, 1.75, 14.6], tgt: [-0.6, 2.05, 4.0], fov: 44, ap: 1.7, focus: 9.5, fog: 0.024, fogCol: 0x1c2b4a, exp: 1.12, mode: 'look', bloom: 0.9, scatter: 0.008 },
   { no: '四', name: '閲覧室', text: 'がらんとした閲覧室。机はわずかで、ストーブのまわりだけが暖かい。',
@@ -4524,7 +4702,7 @@ function frame() {
   }
   {
     const c = (T * 0.5) % 1, k = Math.sin(c * TAU);
-    shoveler.body.rotation.x = 0.35 + 0.25 * Math.max(0, k);
+    shoveler.body.rotation.x = 0.16 + 0.16 * Math.max(0, k);
     shoveler.arms[0].rotation.x = shoveler.arms[1].rotation.x = -0.7 - 0.35 * Math.max(0, -k);
     shoveler.body.rotation.y = 0.25 * Math.max(0, -k);
     shoveler.legs[0].hip.rotation.x = -0.25; shoveler.legs[0].knee.rotation.x = 0.35;
@@ -4567,6 +4745,8 @@ function frame() {
   post.scatU.uScatter.value = QUALITY ? (v.scatter ?? 0.011) * (scene.fog.density / 0.02) : 0;
   uploadScatter(camZone, v.mode === 'orbit' ? camState.tgt : look);
   const baking = !state.baked;
+  // 月の影は動く人とバスのために毎コマ描くが、館内を見ているあいだは前のままでよい（最初の 2 コマは必ず描く）
+  moon.shadow.autoUpdate = camZone === 0 || state.frames < 2 || baking;
   const movers = baking ? [...WALKERS.map((w) => w.p.root), roadWalker.root, shoveler.root, bus] : [];
   for (const m of movers) m.traverse((o) => { if (o.isMesh && o.castShadow) { o.castShadow = false; o.userData.cs = true; } });
   post.render();
