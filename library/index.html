@@ -312,6 +312,79 @@ function patch(mat, opt = {}) {
       fs = fs.replace('#include <color_fragment>', `#include <color_fragment>
         diffuseColor.rgb *= mix( 1.0, triTex( vWPos, normalize( vWNrm ) ) * 1.25, uTriAmt );`);
     }
+    if (opt.book) {
+      sh.uniforms.tSpine = { value: texSpine }; sh.uniforms.tNz = { value: texNoise };
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute float aSty; varying float vSty; varying vec3 vBP, vBN;')
+        .replace('#include <project_vertex>', '#include <project_vertex>\n vSty = aSty; vBP = position; vBN = normal;');
+      fs = fs.replace('#include <common>', '#include <common>\nvarying float vSty; varying vec3 vBP, vBN; uniform sampler2D tSpine, tNz;')
+        .replace('#include <color_fragment>', `#include <color_fragment>
+          {
+            vec3 base = diffuseColor.rgb;
+            if (vBN.z > 0.5) {
+              vec2 uv = vec2((vSty + 0.02 + 0.96 * (vBP.x + 0.5)) / 16.0, vBP.y + 0.5);
+              vec3 t = texture2D(tSpine, uv).rgb;
+              float lum = dot(base, vec3(0.3, 0.5, 0.2));
+              vec3 ink = lum > 0.22 ? base * 0.18 : mix(vec3(0.62, 0.45, 0.16), vec3(0.75, 0.7, 0.58), step(8.0, vSty));
+              vec3 c = mix(base * t.r * 1.2, ink, t.g * 0.85);
+              diffuseColor.rgb = mix(c, vec3(0.62, 0.55, 0.41) * t.r, t.b);
+            } else if (abs(vBN.y) > 0.5) {
+              float cover = max(step(0.42, abs(vBP.x)), step(0.47, vBP.z));
+              vec3 page = vec3(0.68, 0.6, 0.45) * (0.8 + 0.2 * step(0.5, fract(vBP.x * 24.0)));
+              diffuseColor.rgb = mix(page, base * 0.85, cover);
+            } else if (vBN.z < -0.5) diffuseColor.rgb = vec3(0.66, 0.58, 0.44);
+            diffuseColor.rgb *= 0.82 + 0.3 * texture2D(tNz, vWPos.xy * 1.7 + vWPos.z).r;
+          }`);
+    }
+    if (opt.wood) {
+      // 木は、部材ごとの木目の向き（いちばん長い辺）と、部材ごとの色むらを頂点が持つ
+      sh.uniforms.tGrain = { value: texGrain }; sh.uniforms.tNz = { value: texNoise };
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute vec4 aGrain;\nvarying vec4 vGrain;')
+        .replace('#include <project_vertex>', '#include <project_vertex>\n vGrain = aGrain;');
+      fs = fs.replace('#include <common>', `#include <common>
+        varying vec4 vGrain; uniform sampler2D tGrain, tNz; float gRough = 0.0;
+        float h11(float x){ return fract(sin(x * 91.17) * 4375.85); }
+        float grainOf(vec3 p, vec3 n, vec3 d, float o){
+          vec3 c = cross(n, d); float l = length(c);
+          vec2 uv = l > 0.3 ? vec2(dot(p, c / l) * 1.7, dot(p, d) * 0.42) : vec2(p.x + p.y, p.z + p.y) * 2.6;
+          return texture2D(tGrain, uv + vec2(o * 7.31, o * 3.77)).r;
+        }
+        float groove(float u, float w){ float e = min(fract(u), 1.0 - fract(u)), f = fwidth(u); return 1.0 - smoothstep(w, w + max(f, 0.004), e); }`)
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = clamp(roughnessFactor + gRough, 0.08, 1.0);');
+      const body = {
+        grain: `vec3 gd = normalize(vGrain.xyz + 1e-4); float g0 = grainOf(vWPos, gn, gd, vGrain.w);
+          diffuseColor.rgb *= mix(1.0, g0 * 1.28, 0.95) * (0.9 + 0.2 * h11(vGrain.w * 13.0 + 0.3)); gRough = (0.8 - g0) * 0.5;`,
+        // 床：東西に張った板。継ぎ目は板ごとにずれ、人の通る所は塗りが擦れて白っぽく、よけた所は艶が残る
+        floor: `float row = floor(vWPos.z / 0.12), jx = vWPos.x / 1.9 + h11(row) * 5.0, id = row * 7.0 + floor(jx);
+          float gf = grainOf(vWPos, gn, vec3(1.0, 0.0, 0.0), h11(id));
+          diffuseColor.rgb *= gf * 1.25 * (0.78 + 0.42 * h11(id + 3.1));
+          float n1 = texture2D(tNz, vWPos.xz * 0.21).r, n2 = texture2D(tNz, vWPos.xz * 1.3).g;
+          float way = max(smoothstep(0.75, 0.1, abs(vWPos.x - 0.35)) * smoothstep(1.4, 0.7, vWPos.z) * step(-1.6, vWPos.z),
+            smoothstep(0.75, 0.15, abs(vWPos.z - 1.2)) * smoothstep(-0.4, 0.6, vWPos.x));
+          way = max(way, smoothstep(1.7, 0.7, distance(vWPos.xz, vec2(4.0, -0.3))));
+          way = clamp(way * (0.55 + 0.9 * n1) - 0.25 * n2, 0.0, 1.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(dot(diffuseColor.rgb, vec3(0.4, 0.4, 0.2))) * vec3(1.32, 1.16, 0.98), way * 0.5);
+          diffuseColor.rgb *= 1.0 - 0.3 * smoothstep(0.55, 0.8, n2) * (1.0 - way);
+          float gr = max(groove(vWPos.z / 0.12, 0.018), groove(jx, 0.0012));
+          diffuseColor.rgb *= 1.0 - 0.75 * gr;
+          gRough = -0.17 + 0.3 * way + (0.8 - gf) * 0.5 + 0.2 * (n1 - 0.5) + gr * 0.4;`,
+        // 腰板：縦の羽目板。裾は靴と箒で擦れて暗い
+        wains: `float uu = (abs(gn.x) > 0.5 ? vWPos.z : vWPos.x) / 0.105, id = floor(uu);
+          float gf = grainOf(vWPos, gn, vec3(0.0, 1.0, 0.0), h11(id));
+          diffuseColor.rgb *= gf * 1.28 * (0.84 + 0.3 * h11(id + 1.7));
+          float gr = groove(uu, 0.035); diffuseColor.rgb *= 1.0 - 0.62 * gr;
+          float nz = texture2D(tNz, vec2(uu * 0.05, vWPos.y * 0.4)).r;
+          diffuseColor.rgb *= 1.0 - 0.45 * smoothstep(0.95, 0.5, vWPos.y + nz * 0.25);
+          gRough = (0.8 - gf) * 0.5 + gr * 0.3;`,
+        // 土間：たたき。入口から框まで、解けた雪で濡れている
+        doma: `float n1 = texture2D(tNz, vWPos.xz * 0.45).r, n2 = texture2D(tNz, vWPos.xz * 2.3).g;
+          diffuseColor.rgb *= 0.72 + 0.42 * n1 + 0.16 * (n2 - 0.5);
+          float wet = smoothstep(0.5, 0.62, n1 + 0.32 * (1.0 - smoothstep(0.1, 0.8, abs(vWPos.x - 0.05))) - 0.1 * n2);
+          diffuseColor.rgb *= mix(1.0, 0.5, wet); gRough = -0.74 * wet;`,
+      }[opt.wood];
+      fs = fs.replace('#include <color_fragment>', `#include <color_fragment>\n { vec3 gn = normalize(vWNrm);\n ${body}\n }`);
+    }
     if (opt.weather) {
       Object.assign(sh.uniforms, WU);
       sh.vertexShader = sh.vertexShader
@@ -381,7 +454,7 @@ function patch(mat, opt = {}) {
     }
     sh.fragmentShader = fs;
   };
-  mat.customProgramCacheKey = () => 'z' + (opt.tri ? 't' : '') + (opt.sparkle ? 's' : '') + (opt.ice ? 'i' : '') + (opt.weather ? 'w' : '') + (opt.key || '');
+  mat.customProgramCacheKey = () => 'z' + (opt.book ? 'book' : '') + (opt.wood || '') + (opt.tri ? 't' : '') + (opt.sparkle ? 's' : '') + (opt.ice ? 'i' : '') + (opt.weather ? 'w' : '') + (opt.key || '');
   return mat;
 }
 
@@ -397,6 +470,7 @@ function patch(mat, opt = {}) {
 }
 
 // ---------- 手で描く模様（canvas） ----------
+const SERIF = "'Shippori Mincho', 'Hiragino Mincho ProN', 'Yu Mincho', serif";
 function canvasTex(w, h, draw, opt = {}) {
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   const g = c.getContext('2d');
@@ -437,17 +511,29 @@ const texMottle = canvasTex(256, 256, (g, w, h) => {
   }
   g.putImageData(im, 0, 0);
 }, { linear: true });
-// 本の背：上下の帯と、ところどころの題箋
-const texSpine = canvasTex(64, 256, (g, w, h) => {
-  g.fillStyle = '#d0d0d0'; g.fillRect(0, 0, w, h);
-  g.fillStyle = '#777'; g.fillRect(0, 14, w, 10); g.fillRect(0, h - 26, w, 10);
-  g.fillStyle = '#fff'; g.fillRect(0, 28, w, 3); g.fillRect(0, h - 31, w, 3);
-  g.fillStyle = '#f2f2f2'; g.fillRect(10, 60, w - 20, 70);
-  g.fillStyle = '#888';
-  for (let i = 0; i < 5; i++) g.fillRect(w / 2 - 3, 70 + i * 11, 6, 6);
-  // 請求記号のラベル（背の下のほうの白い札）
-  g.fillStyle = '#ffffff'; g.fillRect(6, h - 74, w - 12, 40);
-  g.fillStyle = '#555'; g.fillRect(14, h - 66, w - 28, 5); g.fillRect(18, h - 55, w - 36, 4); g.fillRect(16, h - 45, w - 32, 4);
+// 本の背を 16 種並べた模様。R は地の濃淡、G は箔押しや刷りの文字、B は紙の題箋と請求記号の札
+const SPINE_TITLES = ['雪国の暮らし', '郷土史', '北越雪譜', '山の民話集', '世界文学全集', '冬の星座', '日本の野鳥', '農業便覧', '町史 上巻', '銀の匙', '植物図鑑', '鉄道紀行', '料理の本', '百科事典', '詩集 冬', '民具の研究'];
+const texSpine = canvasTex(1024, 512, (g, w, h) => {
+  g.fillStyle = 'rgb(200,0,0)'; g.fillRect(0, 0, w, h);
+  SPINE_TITLES.forEach((t, i) => {
+    const x = i * 64;
+    // 角の丸み：背の両端を暗く。布目とすれ
+    const gr = g.createLinearGradient(x, 0, x + 64, 0); gr.addColorStop(0, 'rgb(130,0,0)'); gr.addColorStop(0.2, 'rgb(205,0,0)'); gr.addColorStop(0.5, 'rgb(225,0,0)'); gr.addColorStop(0.8, 'rgb(205,0,0)'); gr.addColorStop(1, 'rgb(130,0,0)');
+    g.fillStyle = gr; g.fillRect(x, 0, 64, h);
+    g.fillStyle = 'rgb(150,0,0)'; g.fillRect(x, 0, 64, 5); g.fillRect(x, h - 6, 64, 6);
+    const paper = i % 5 === 1 || i % 7 === 4, sty = i % 4;
+    if (sty === 0) for (const y of [26, 34, h - 40, h - 32]) { g.fillStyle = 'rgb(200,200,0)'; g.fillRect(x, y, 64, 3); }
+    if (sty === 1) for (let k = 0; k < 5; k++) { g.fillStyle = 'rgb(150,0,0)'; g.fillRect(x, 60 + k * 90, 64, 7); g.fillStyle = 'rgb(245,0,0)'; g.fillRect(x, 58 + k * 90, 64, 2); }
+    if (sty === 2) { g.fillStyle = 'rgb(200,170,0)'; g.fillRect(x, 0, 64, 22); g.fillRect(x, h - 30, 64, 12); }
+    if (paper) { g.fillStyle = 'rgb(225,0,255)'; g.fillRect(x + 11, 48, 42, 46 * t.length > 250 ? 262 : 46 * t.length + 20); }
+    g.fillStyle = paper ? 'rgb(60,0,255)' : 'rgb(200,235,0)'; g.font = `700 36px ${SERIF}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    const st = Math.min(42, 250 / t.length);
+    [...t].forEach((c, k) => { if (c !== ' ') g.fillText(c, x + 32, 76 + k * st); });
+    // 請求記号の札
+    g.fillStyle = 'rgb(235,0,255)'; g.fillRect(x + 7, 392, 50, 64);
+    g.fillStyle = 'rgb(150,0,255)'; g.fillRect(x + 7, 408, 50, 2); g.fillRect(x + 7, 432, 50, 2);
+    g.fillStyle = 'rgb(70,0,255)'; g.font = '700 18px sans-serif'; g.fillText(String(100 + (i * 137) % 900), x + 32, 421); g.fillText('ユキ', x + 32, 445);
+  });
 }, { linear: true });
 // 窓の霜（縁ほど白い）
 const texFrost = canvasTex(256, 256, (g, w, h) => {
@@ -490,7 +576,6 @@ const texSoil = canvasTex(512, 256, (g, w, h) => {
 });
 
 // 文字を描いた板（看板・張り紙・時刻表）
-const SERIF = "'Shippori Mincho', 'Hiragino Mincho ProN', 'Yu Mincho', serif";
 const SANS = "'Zen Kaku Gothic New', 'Hiragino Sans', 'Yu Gothic', sans-serif";
 function textTex(w, h, draw) { return canvasTex(w, h, draw, { clamp: true }); }
 function vtext(g, s, x, y, size, step, font = SERIF) {
@@ -517,6 +602,25 @@ const texNoise = (() => {
   t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.needsUpdate = true;
   return t;
 })();
+// 木目：v が木の長さの向き。導管の細い筋と、ゆるく波打つ年輪。上下左右に繰り返せる
+const texGrain = (() => {
+  const N = 512, d = new Uint8Array(N * N * 4);
+  const pn = (x, y, cx, cy) => {
+    const X = x * cx / N, Y = y * cy / N, xi = Math.floor(X), yi = Math.floor(Y), xf = X - xi, yf = Y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const h = (a, b) => hash2((a % cx) + cx * 57, (b % cy) + cy * 113);
+    const a = h(xi, yi) + (h(xi + 1, yi) - h(xi, yi)) * u, b = h(xi, yi + 1) + (h(xi + 1, yi + 1) - h(xi, yi + 1)) * u; return a + (b - a) * v;
+  };
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const w = (pn(x, y, 3, 2) - 0.5) * 70 + (pn(x, y, 7, 4) - 0.5) * 18, xx = ((x + w) % N + N) % N;
+    const ring = 0.5 + 0.5 * Math.sin(xx / N * TAU * 13), fib = pn(xx, y, 170, 9), pore = pn(xx, y, 256, 26);
+    const v = 0.80 + 0.13 * (ring - 0.5) + 0.2 * (fib - 0.5) - 0.2 * smooth(0.72, 0.95, pore) + 0.12 * (pn(x, y, 5, 3) - 0.5), i = (y * N + x) * 4;
+    d[i] = d[i + 1] = d[i + 2] = clamp(v, 0, 1) * 255; d[i + 3] = 255;
+  }
+  const t = new THREE.DataTexture(d, N, N, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
+  return t;
+})();
+
 // 屋根の下（雪の載らない場所）：x0, z0, x1, z1 と、その屋根の下端の高さ
 const SHELTERS = [
   [-1.65, -5.25, 8.05, 4.65, 3.6], [-8.55, -3.05, -1.0, 1.75, 3.1], [-0.95, 3.95, 1.15, 5.2, 2.8], [-3.65, 1.1, -0.95, 4.25, 2.5],
@@ -532,7 +636,11 @@ const WU = {
 
 // ---------- 材質 ----------
 const M = {};
-M.wood = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82 }), { tri: texBoards, triScale: 0.42, weather: true });
+M.wood = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.72 }), { wood: 'grain', weather: true });
+M.floor = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55 }), { wood: 'floor' });
+M.wains = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 }), { wood: 'wains' });
+M.doma = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }), { wood: 'doma' });
+M.siding = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82 }), { tri: texBoards, triScale: 0.42, weather: true });
 M.plain = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }), { tri: texMottle, triScale: 0.6, triAmt: 0.55, weather: true });
 M.metal = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.45, metalness: 0.55 }), { tri: texMottle, triScale: 1.3, triAmt: 0.6, weather: true });
 M.glow = new THREE.MeshBasicMaterial({ vertexColors: true });
@@ -610,7 +718,9 @@ function snowSlab(w, h, d, r) {
 }
 
 class Builder {
-  constructor() { this.lists = {}; this.stack = [new THREE.Matrix4()]; this.grime = 0; }
+  constructor() { this.lists = {}; this.stack = [new THREE.Matrix4()]; this.grime = 0; this.grain = null; }
+  // 木目の向きを世界座標で決めておく（決めなければ、いちばん長い辺の向き）
+  withGrain(v, fn) { const o = this.grain; this.grain = v; fn(); this.grain = o; }
   // 汚れの量を決めて中身を作る：withGrime(0.4, () => {...})
   withGrime(g, fn) { const o = this.grime; this.grime = g; fn(); this.grime = o; }
   get top() { return this.stack[this.stack.length - 1]; }
@@ -626,7 +736,7 @@ class Builder {
     _e.set(rx, ry, rz, 'YXZ');
     _m.compose(_p.set(x, y, z), _q.setFromEuler(_e), _s.set(sx, sy, sz));
     const m = this.top.clone().multiply(_m);
-    (this.lists[mat] ||= []).push({ geo, m, color: toColor(color), grime: this.grime });
+    (this.lists[mat] ||= []).push({ geo, m, color: toColor(color), grime: this.grime, grain: this.grain });
   }
   box(mat, color, w, h, d, x, y, z, ry = 0, rx = 0, rz = 0) { this.add(mat, GEO.box, color, x, y, z, w, h, d, rx, ry, rz); }
   // 下端が y の箱（置くときに便利）
@@ -638,13 +748,13 @@ class Builder {
     const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5);
     const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
     _m.compose(mid, q, _s.set(r * 2, len, r * 2));
-    (this.lists[mat] ||= []).push({ geo: r < 0.016 ? GEO.cyl4 : geo, m: this.top.clone().multiply(_m), color: toColor(color), grime: this.grime });
+    (this.lists[mat] ||= []).push({ geo: r < 0.016 ? GEO.cyl4 : geo, m: this.top.clone().multiply(_m), color: toColor(color), grime: this.grime, grain: this.grain });
   }
   sphere(mat, color, rx, ry, rz, x, y, z, geo = GEO.sph) { this.add(mat, geo, color, x, y, z, rx * 2, ry * 2, rz * 2); }
   geo(mat, color, geometry, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, s = 1) {
     _e.set(rx, ry, rz, 'YXZ');
     _m.compose(_p.set(x, y, z), _q.setFromEuler(_e), _s.set(s, s, s));
-    (this.lists[mat] ||= []).push({ geo: geometry, m: this.top.clone().multiply(_m), color: toColor(color), grime: this.grime });
+    (this.lists[mat] ||= []).push({ geo: geometry, m: this.top.clone().multiply(_m), color: toColor(color), grime: this.grime, grain: this.grain });
   }
   // 雪の帽子：上面が y の場所に、幅 w・奥行 d・厚み h の柔らかい塊を載せる
   snow(w, d, h, x, y, z, ry = 0, rx = 0, rz = 0) {
@@ -673,13 +783,22 @@ class Builder {
 function mergeList(list) {
   let nv = 0, ni = 0;
   for (const it of list) { nv += it.geo.attributes.position.count; ni += it.geo.index ? it.geo.index.count : it.geo.attributes.position.count; }
-  const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), uv = new Float32Array(nv * 2), col = new Float32Array(nv * 3), gr = new Float32Array(nv);
+  const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), uv = new Float32Array(nv * 2), col = new Float32Array(nv * 3), gr = new Float32Array(nv), ga = new Int8Array(nv * 4);
   const idx = new Uint32Array(ni);
   let vo = 0, io = 0;
   const v = new THREE.Vector3(), nm = new THREE.Matrix3();
   for (const it of list) {
     const g = it.geo, P = g.attributes.position, N = g.attributes.normal, U = g.attributes.uv, K = g.attributes.tint;
     nm.getNormalMatrix(it.m);
+    // 木目の向き：形の箱のいちばん長い辺
+    if (!g.boundingBox) g.computeBoundingBox();
+    const e = it.m.elements, bb = g.boundingBox; let gd = it.grain;
+    if (!gd) {
+      const L = [0, 1, 2].map((k) => Math.hypot(e[k * 4], e[k * 4 + 1], e[k * 4 + 2]) * (k === 0 ? bb.max.x - bb.min.x : k === 1 ? bb.max.y - bb.min.y : bb.max.z - bb.min.z));
+      const k = L[0] >= L[1] && L[0] >= L[2] ? 0 : L[1] >= L[2] ? 1 : 2;
+      gd = new THREE.Vector3(e[k * 4], e[k * 4 + 1], e[k * 4 + 2]).normalize();
+    }
+    const go = Math.floor(hash2(Math.round(e[12] * 97) + Math.round(e[13] * 31) * 7, Math.round(e[14] * 89)) * 127);
     for (let i = 0; i < P.count; i++) {
       v.fromBufferAttribute(P, i).applyMatrix4(it.m);
       pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z;
@@ -689,6 +808,7 @@ function mergeList(list) {
       col[(vo + i) * 3] = it.color.r; col[(vo + i) * 3 + 1] = it.color.g; col[(vo + i) * 3 + 2] = it.color.b;
       if (K) { col[(vo + i) * 3] *= K.getX(i); col[(vo + i) * 3 + 1] *= K.getY(i); col[(vo + i) * 3 + 2] *= K.getZ(i); }
       gr[vo + i] = it.grime || 0;
+      ga[(vo + i) * 4] = gd.x * 127; ga[(vo + i) * 4 + 1] = gd.y * 127; ga[(vo + i) * 4 + 2] = gd.z * 127; ga[(vo + i) * 4 + 3] = go;
     }
     if (g.index) { for (let i = 0; i < g.index.count; i++) idx[io + i] = g.index.getX(i) + vo; io += g.index.count; }
     else { for (let i = 0; i < P.count; i++) idx[io + i] = vo + i; io += P.count; }
@@ -700,6 +820,7 @@ function mergeList(list) {
   out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   out.setAttribute('color', new THREE.BufferAttribute(col, 3));
   out.setAttribute('aGrime', new THREE.BufferAttribute(gr, 1));
+  out.setAttribute('aGrain', new THREE.BufferAttribute(ga, 4, true));
   out.setIndex(new THREE.BufferAttribute(idx, 1));
   out.computeBoundingSphere();
   return out;
@@ -911,23 +1032,27 @@ function wallSide(bd, side, holes, y0, y1, opt = {}) {
     u0 = opt.u0 ?? bd.x0; u1 = opt.u1 ?? bd.x1;
     const zo = side === 'front' ? bd.z1 : bd.z0, s = side === 'front' ? 1 : -1;
     place = (layer, a, b, ya, yb, color, mat) => {
-      const zc = zo - s * (layer === 'out' ? t * 0.25 : t * 0.75);
+      const zc = zo - s * (layer === 'out' ? t * 0.25 : layer === 'cap' ? t * 0.86 : t * 0.75);
       B.box(mat, color, b - a, yb - ya, t * 0.5, (a + b) / 2, (ya + yb) / 2, zc);
     };
   } else {
     u0 = opt.u0 ?? bd.z0; u1 = opt.u1 ?? bd.z1;
     const xo = side === 'east' ? bd.x1 : bd.x0, s = side === 'east' ? 1 : -1;
     place = (layer, a, b, ya, yb, color, mat) => {
-      const xc = xo - s * (layer === 'out' ? t * 0.25 : t * 0.75);
+      const xc = xo - s * (layer === 'out' ? t * 0.25 : layer === 'cap' ? t * 0.86 : t * 0.75);
       B.box(mat, color, t * 0.5, yb - ya, b - a, xc, (ya + yb) / 2, (a + b) / 2);
     };
   }
   for (const [a, b, ya, yb] of wallRects(u0, u1, y0, y1, holes)) {
-    B.withGrime(opt.grime ?? 0.3, () => place('out', a, b, ya, yb, opt.outColor ?? C.siding, opt.outMat ?? 'wood'));
+    B.withGrime(opt.grime ?? 0.3, () => place('out', a, b, ya, yb, opt.outColor ?? C.siding, opt.outMat ?? 'siding'));
     if (opt.noIn) continue;
     // 内側：腰の高さまで板、上は漆喰
     const wy = (opt.wainscot ?? 1.25) + bd.floor;
-    if (ya < wy) place('in', a, b, ya, Math.min(yb, wy), opt.wainColor ?? C.wainscot, 'wood');
+    if (ya < wy) {
+      place('in', a, b, ya, Math.min(yb, wy), opt.wainColor ?? C.wainscot, 'wains');
+      if (yb >= wy - 0.01) place('cap', a, b, wy - 0.045, wy, 0x4a3020, 'wood');
+      if (ya <= bd.floor + 0.02) place('cap', a, b, bd.floor, bd.floor + 0.09, 0x3e2818, 'wood');
+    }
     if (yb > wy) place('in', a, b, Math.max(ya, wy), yb, opt.inColor ?? C.plaster, 'plain');
   }
 }
@@ -936,6 +1061,69 @@ function plank(mat, color, a, b, w, d) {
   B.box(mat, color, Math.hypot(b.x - a.x, b.y - a.y), w, d, (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2, 0, 0, Math.atan2(b.y - a.y, b.x - a.x));
 }
 const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+const lathe = (pts, n = 18) => new THREE.LatheGeometry(pts.map(([a, b]) => new THREE.Vector2(a, b)), n);
+const taper = (r0, r1, h, n = 14) => new THREE.CylinderGeometry(r1, r0, h, n, 1);   // 下 r0、上 r1
+// 鉢植え：0 丸い葉の茂み、1 剣のような葉、2 赤い花。(x, y, z) は鉢の底
+const POT = lathe([[0, 0], [0.052, 0], [0.07, 0.1], [0.078, 0.1], [0.078, 0.125], [0.066, 0.125], [0.062, 0.108], [0, 0.108]]);
+function plant(x, y, z, kind = 0, k = 1) {
+  B.geo('plain', 0x9a5a3a, POT, x, y, z, 0, 0, 0, k); B.cyl('plain', 0x2a1e16, 0.06 * k, 0.01, x, y + 0.108 * k, z);
+  if (kind === 1) {
+    for (let i = 0; i < 9; i++) { const a = R(0, TAU), t = R(0.05, 0.22), L = R(0.2, 0.36) * k; B.add('plain', GEO.cone, jitter(0x4a6a40, 0.05), x + Math.sin(a) * t * L * 0.6, y + 0.1 * k + L / 2, z + Math.cos(a) * t * L * 0.6, 0.045 * k, L, 0.014 * k, t, a, 0); }
+    return;
+  }
+  for (let i = 0; i < 34; i++) {
+    const a = R(0, TAU), e = R(0.05, 1.35), rr = R(0.06, 0.16) * k, px = x + Math.cos(a) * Math.cos(e) * rr, py = y + (0.14 + Math.sin(e) * 0.17 * R(0.6, 1)) * k, pz = z + Math.sin(a) * Math.cos(e) * rr;
+    B.add('plain', GEO.sphLo, jitter(kind === 2 ? 0x3c6238 : 0x355c34, 0.07), px, py, pz, 0.07 * k, 0.012 * k, 0.05 * k, R(-0.5, 0.3), -a, R(-0.4, 0.5));
+    if (i % 5 === 0) B.tube('plain', 0x4a5a30, 0.004, V3(x, y + 0.1 * k, z), V3(px, py, pz));
+    if (kind === 2 && i % 4 === 0) for (let j = 0; j < 4; j++) B.sphere('plain', jitter(0xc0342c, 0.05), 0.013 * k, 0.011 * k, 0.013 * k, px + R(-0.02, 0.02), y + R(0.3, 0.36) * k, pz + R(-0.02, 0.02), GEO.sphLo);
+  }
+}
+// 長靴の片方（つま先が +z）
+function boot(x, y, z, ry, col, k = 1) {
+  B.at(x, y, z, ry, () => {
+    B.geo('metal', col, lathe([[0.046, 0.07], [0.05, 0.12], [0.047, 0.2], [0.056, 0.31], [0.06, 0.33], [0.054, 0.335], [0.046, 0.3], [0.04, 0.2]]), 0, 0, -0.03, 0, 0, 0, k);
+    B.sphere('metal', col, 0.05 * k, 0.045 * k, 0.12 * k, 0, 0.055 * k, 0.035 * k);
+    B.add('plain', snowSlab(0.105, 0.03, 0.27, 0.012), 0x2a2622, 0, 0.015 * k, 0.02 * k, k, k, k);
+    B.geo('plain', 0xd8d0c0, new THREE.TorusGeometry(0.057 * k, 0.005 * k, 6, 18), 0, 0.33 * k, -0.03 * k, PI / 2);
+  });
+}
+// たたんだ傘：石突きが a、持ち手は曲がった木
+function closedUmbrella(x, y, z, lean, dir, col) {
+  B.at(x, y, z, dir, () => {
+    B.add('plain', GEO.cone, col, 0, 0.36, 0, 0.085, 0.62, 0.085, PI, 0, 0); B.geo('plain', col, lathe([[0.04, 0.62], [0.05, 0.66], [0.022, 0.74]]), 0, 0, 0);
+    for (let i = 0; i < 6; i++) { const a = i / 6 * TAU; B.tube('plain', jitter(col, 0.05), 0.007, V3(0, 0.1, 0), V3(Math.cos(a) * 0.042, 0.66, Math.sin(a) * 0.042)); }
+    B.box('plain', col, 0.09, 0.02, 0.09, 0, 0.5, 0, 0.4);
+    B.cyl('metal', 0x8a8e94, 0.006, 0.9, 0, 0.45, 0); B.geo('wood', 0x6a3a20, new THREE.TorusGeometry(0.035, 0.01, 8, 14, PI), 0.035, 0.9, 0); B.cyl('wood', 0x6a3a20, 0.01, 0.14, 0, 0.84, 0);
+  }, lean);
+}
+function slipper(x, y, z, ry, col) {
+  B.at(x, y, z, ry, () => { B.add('plain', snowSlab(0.095, 0.02, 0.25, 0.01), 0xb8a888, 0, 0.01, 0, 1, 1, 1); B.add('plain', GEO.sph, col, 0, 0.02, 0.06, 0.1, 0.075, 0.13); });
+}
+// 湯呑み
+const CUP = lathe([[0, 0.004], [0.022, 0.004], [0.024, 0], [0.026, 0.006], [0.036, 0.03], [0.038, 0.082], [0.034, 0.082], [0.031, 0.03], [0, 0.02]]);
+function teacup(x, y, z, col = 0xd8d0c0) { B.geo('plain', col, CUP, x, y, z); B.cyl('plain', 0x6a6a30, 0.032, 0.004, x, y + 0.06, z); }
+function mikan(x, y, z) { B.sphere('plain', jitter(0xd8781c, 0.03), 0.032, 0.026, 0.032, x, y + 0.026, z); B.cyl('plain', 0x3a5a2a, 0.005, 0.004, x, y + 0.052, z); }
+// 掛かった外套：肩から裾へ広がり、縦のひだが入る
+const COAT = (() => {
+  const g = new THREE.CylinderGeometry(0.11, 0.19, 0.95, 40, 8, true), P = g.attributes.position;
+  for (let i = 0; i < P.count; i++) {
+    const x = P.getX(i), y = P.getY(i), z = P.getZ(i), a = Math.atan2(z, x), t = 0.5 - y / 0.95, rr = 1 + (0.03 + 0.13 * t) * Math.sin(a * 7 + 1) * Math.cos(a * 2);
+    P.setXYZ(i, x * rr * (1.15 - 0.25 * t), y - 0.06 * smooth(0.5, 1, Math.abs(Math.cos(a))) * (1 - t), z * rr * 0.55);
+  }
+  g.computeVertexNormals(); return g;
+})();
+function hangingCoat(x, y, z, ry, col) {
+  B.at(x, y, z, ry, () => {
+    B.geo('plain', col, COAT, 0, -0.52, 0); B.sphere('plain', col, 0.125, 0.05, 0.065, 0, -0.05, 0);
+    for (const sd of [-1, 1]) { B.geo('plain', jitter(col, 0.03), taper(0.04, 0.052, 0.6), sd * 0.15, -0.38, 0.015, 0, 0, sd * 0.1); }
+    B.geo('plain', jitter(col, 0.05), new THREE.TorusGeometry(0.055, 0.02, 6, 14), 0, -0.01, 0.01, PI / 2 - 0.3);
+    for (let k = 0; k < 4; k++) B.sphere('plain', 0x1a1612, 0.01, 0.01, 0.006, 0.01, -0.22 - k * 0.16, 0.07 + k * 0.007, GEO.sphLo);
+  });
+}
+// 開いた本：真ん中の谷から頁がふくらむ
+let texPage;
+const GEO_PAGE = (() => { const g = new THREE.PlaneGeometry(0.34, 0.24, 24, 1).rotateX(-PI / 2), P = g.attributes.position; for (let i = 0; i < P.count; i++) { const t = Math.abs(P.getX(i)) / 0.17; P.setY(i, 0.03 * Math.sin(Math.min(1, t * 1.15) * PI) ** 0.6 * (1 - 0.35 * t) + 0.004); } g.computeVertexNormals(); return g; })();
+function openBook(x, y, z, ry, col) { B.at(x, y, z, ry, () => { B.box('plain', col, 0.36, 0.006, 0.26, 0, 0.003, 0); B.box('plain', 0xcfc4a8, 0.33, 0.012, 0.236, 0, 0.011, 0); B.geo('page', 0xffffff, GEO_PAGE, 0, 0.012, 0); }); }
 
 // --- 外壁と窓 ---
 useRng(311);
@@ -1343,8 +1531,7 @@ function topItem(x, y, depth) {
   } else if (r < 0.52) {      // 資料の箱
     B.block('plain', pick([0xb59a6e, 0xc8b48c, 0x8f7a5a, 0x6e6a60]), R(0.25, 0.4), R(0.14, 0.24), depth * 0.8, x, y, 0, R(-0.1, 0.1));
   } else if (r < 0.64) {      // 鉢植え
-    B.cyl('plain', 0xa0603a, 0.07, 0.12, x, y + 0.06, 0);
-    B.sphere('plain', 0x3f6a3a, 0.12, 0.11, 0.12, x, y + 0.2, 0);
+    plant(x, y, 0, RI(0, 1));
   } else if (r < 0.74) {      // 地球儀
     B.cyl('wood', 0x4a3020, 0.06, 0.02, x, y + 0.01, 0);
     B.tube('metal', C.brass, 0.008, new THREE.Vector3(x, y, 0), new THREE.Vector3(x, y + 0.2, 0));
@@ -1402,9 +1589,9 @@ const CEIL = MAIN.ceil;
 const DOMA = { x1: 1.0, z0: 1.1, y: 0.22 };   // 土間（上がり框の線が z0）
 {
   // 床（板張り）、土間（たたき）、上がり框と沓脱石
-  B.block('wood', C.floor, IN.x1 - IN.x0, 0.1, DOMA.z0 - 0.07 - IN.z0, (IN.x0 + IN.x1) / 2, F - 0.1, (IN.z0 + DOMA.z0 - 0.07) / 2);
-  B.block('wood', C.floor, IN.x1 - DOMA.x1, 0.1, IN.z1 - DOMA.z0 + 0.07, (DOMA.x1 + IN.x1) / 2, F - 0.1, (DOMA.z0 - 0.07 + IN.z1) / 2);
-  B.block('plain', 0x8c877d, DOMA.x1 - IN.x0, 0.08, IN.z1 - DOMA.z0, (IN.x0 + DOMA.x1) / 2, DOMA.y - 0.08, (DOMA.z0 + IN.z1) / 2);
+  B.block('floor', 0x96694a, IN.x1 - IN.x0, 0.1, DOMA.z0 - 0.07 - IN.z0, (IN.x0 + IN.x1) / 2, F - 0.1, (IN.z0 + DOMA.z0 - 0.07) / 2);
+  B.block('floor', 0x96694a, IN.x1 - DOMA.x1, 0.1, IN.z1 - DOMA.z0 + 0.07, (DOMA.x1 + IN.x1) / 2, F - 0.1, (DOMA.z0 - 0.07 + IN.z1) / 2);
+  B.block('doma', 0x9a948a, DOMA.x1 - IN.x0, 0.08, IN.z1 - DOMA.z0, (IN.x0 + DOMA.x1) / 2, DOMA.y - 0.08, (DOMA.z0 + IN.z1) / 2);
   B.box('wood', 0x3e2818, DOMA.x1 - IN.x0 + 0.06, F - DOMA.y, 0.14, (IN.x0 + DOMA.x1) / 2 + 0.03, (F + DOMA.y) / 2, DOMA.z0);
   B.box('wood', 0x3e2818, 0.12, F - DOMA.y, IN.z1 - DOMA.z0, DOMA.x1 + 0.03, (F + DOMA.y) / 2, (DOMA.z0 + IN.z1) / 2);
   B.withGrime(0.3, () => B.block('plain', 0x77736c, 0.85, 0.13, 0.34, -0.05, DOMA.y, DOMA.z0 + 0.3));
@@ -1445,7 +1632,7 @@ let texBoard;
     B.box('wood', 0x4a3020, 0.03, H - 1.2, 0.03, 0, 1.2 + (H - 1.2) / 2, D + 0.02);
     B.at(0, 1.62, D + 0.02, 0, () => WIN_GLASS.push({ m: B.top.clone(), w: L - 0.12, h: 0.8, clear: true }));
     // 天板の上：鉢植えと箱
-    B.cyl('plain', 0xa0603a, 0.08, 0.13, -0.4, H + 0.09, D / 2); B.sphere('plain', 0x3f6a3a, 0.15, 0.14, 0.15, -0.4, H + 0.27, D / 2);
+    plant(-0.4, H + 0.03, D / 2, 0, 1.2);
     B.block('plain', 0xb59a6e, 0.4, 0.2, 0.26, 0.3, H + 0.03, D / 2);
   });
   // 土間の左手の壁：黒板のような深緑の掲示板に、磁石で留めた張り紙と白墨の字
@@ -1486,7 +1673,7 @@ let texBoard;
     for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
       if (rnd() < 0.45) continue;
       const u = -W / 2 + (W * (c + 0.5)) / 4, col = pick([0x1a1a1a, 0x4a3020, 0x2a2a35, 0x8a2a24, 0x6a6a70]);
-      for (const s of [-1, 1]) B.box('plain', col, 0.09, 0.08, 0.24, u + s * 0.06, r * 0.25 + 0.1, Dp / 2);
+      for (const s of [-1, 1]) { B.sphere('plain', col, 0.042, 0.045, 0.12, u + s * 0.05, r * 0.25 + 0.075, Dp / 2); B.box('plain', 0x1a1612, 0.07, 0.015, 0.23, u + s * 0.05, r * 0.25 + 0.04, Dp / 2); }
     }
     B.block('wood', 0x7a5232, W + 0.04, 0.04, Dp + 0.04, 0, Hh, Dp / 2);
     B.cyl('plain', 0x2a4a5a, 0.06, 0.2, 0.35, Hh + 0.14, Dp / 2);
@@ -1500,21 +1687,25 @@ let texBoard;
   B.box('wood', 0x4a3020, 0.04, 0.08, 1.0, HX, 2.0, 3.0);
   for (const [z, c] of [[2.65, 0x3a3f4a], [3.0, 0x7a3a2a], [3.35, 0x2f4a3a]]) {
     B.cyl('metal', C.brass, 0.012, 0.08, HX - 0.05, 2.01, z, 0, 0, PI / 2);
-    B.add('plain', GEO.cone, c, HX - 0.11, 1.66, z, 0.34, 0.62, 0.2, 0, 0, 0);
-    B.sphere('plain', c, 0.11, 0.06, 0.08, HX - 0.1, 1.97, z);
+    hangingCoat(HX - 0.09, 1.99, z, -PI / 2, c);
   }
   B.tube('plain', 0xb02a22, 0.035, V3(HX - 0.07, 1.98, 3.18), V3(HX - 0.13, 1.45, 3.22));
   // 床のスリッパ（土間の側へ向けて並べてある）と、土間の長靴・傘立て・マット
   for (let i = 0; i < 4; i++) {
     const x = -0.6 + i * 0.36, c = pick([0x7a2a2a, 0x2a4a6a, 0x5a6a3a, 0x8a6a4a]);
-    for (const s of [-1, 1]) B.box('plain', c, 0.1, 0.03, 0.25, x + s * 0.06, F + 0.015, DOMA.z0 - 0.22, R(-0.05, 0.05));
+    for (const s of [-1, 1]) slipper(x + s * 0.058, F, DOMA.z0 - 0.24, PI + R(-0.06, 0.06), c);
   }
-  for (const [x, z, c, a] of [[-0.25, 0.45, 0x1a1a1a, 0.1], [-0.1, 0.48, 0x1a1a1a, -0.05], [0.42, 0.4, 0x8a2a24, 0.3], [0.56, 0.44, 0x8a2a24, 0.25]]) B.block('plain', c, 0.11, 0.32, 0.27, x, DOMA.y, DOMA.z0 + z, a);
-  for (const [x, z] of [[-0.22, DOMA.z0 + 0.68], [0.5, DOMA.z0 + 0.65]]) B.box('plain', 0xf0f2f6, 0.14, 0.02, 0.12, x, DOMA.y + 0.005, z);   // 長靴から落ちた雪
-  B.box('plain', 0x4a3a30, 1.2, 0.015, 0.6, 0.0, DOMA.y + 0.008, 3.42);
+  for (const [x, z, c, a] of [[-0.25, 0.45, 0x1a1a1a, 0.1], [-0.1, 0.48, 0x1a1a1a, -0.05], [0.42, 0.4, 0x8a2a24, 0.3], [0.56, 0.44, 0x8a2a24, 0.25]]) boot(x, DOMA.y, DOMA.z0 + z, PI + a, c);
+  B.box('plain', 0x4a3a30, 1.2, 0.018, 0.6, 0.0, DOMA.y + 0.009, 3.42);
+  for (let k = 0; k < 24; k++) B.box('plain', k % 2 ? 0x5a4636 : 0x3e3026, 0.048, 0.012, 0.56, -0.575 + k * 0.05, DOMA.y + 0.021, 3.42);
+  for (let k = 0; k < 26; k++) { const a = R(0, 1); B.sphere('plain', 0xaeb8c4, R(0.01, 0.035), R(0.004, 0.012), R(0.01, 0.03), R(-0.5, 0.6), DOMA.y + 0.003 + (a < 0.4 ? 0.024 : 0), a < 0.4 ? R(3.2, 3.68) : R(1.7, 3.1), GEO.sphLo); }
+  // 柱に掛けた小ぼうきと、框に腰掛けて置いた手提げ
+  B.at(IN.x0 + 0.05, 1.5, 2.95, PI / 2, () => { B.tube('wood', 0xb89a5a, 0.01, V3(0, 0, 0), V3(0, 0.35, 0.01)); B.geo('plain', 0x9a8248, taper(0.075, 0.018, 0.24), 0, -0.1, 0.01, 0, 0, 0); });
+  B.at(-0.62, F, DOMA.z0 - 0.02, 0.3, () => { B.add('plain', snowSlab(0.3, 0.24, 0.13, 0.05), 0x7a6a48, 0, 0.12, 0, 1, 1, 1); for (const sd of [-1, 1]) B.geo('plain', 0x5a4a30, new THREE.TorusGeometry(0.07, 0.008, 6, 16, PI), 0, 0.23, sd * 0.04); });
   B.at(0.8, DOMA.y, 2.0, 0, () => {
     B.cyl('metal', 0x5a6a5a, 0.14, 0.48, 0, 0.24, 0, 0, 0, 0, GEO.cylOpen);
-    for (let i = 0; i < 3; i++) { const a = i * 1.9; B.tube('plain', pick([0x223a5a, 0xdfe8f0, 0x2a2a2a]), 0.032, V3(Math.cos(a) * 0.05, 0.05, Math.sin(a) * 0.05), V3(Math.cos(a) * 0.12, 0.92, Math.sin(a) * 0.12)); }
+    for (let i = 0; i < 4; i++) closedUmbrella(Math.sin(i * 1.7) * 0.05, 0.03, Math.cos(i * 1.7) * 0.05, 0.1, i * 1.7, [0x223a5a, 0x7a2a2a, 0x23231f, 0x4a5a3a][i]);
+    B.geo('metal', 0x7a8a7a, new THREE.TorusGeometry(0.14, 0.008, 6, 24), 0, 0.48, 0, PI / 2);
   });
 }
 
@@ -1553,7 +1744,7 @@ function counterSlab(inf, y0, h, mat, color) {
 }
 {
   counterSlab(-0.03, F, 0.1, 'wood', 0x3a2618);                 // 蹴込み
-  counterSlab(0, F + 0.1, CT.h - 0.1, 'wood', 0x6a4528);         // 腰
+  B.withGrain(V3(0, 1, 0), () => counterSlab(0, F + 0.1, CT.h - 0.1, 'wood', 0x7a5034));         // 腰
   counterSlab(0.04, F + CT.h, 0.045, 'wood', 0x8a6040);          // 天板
   // 腰板の継ぎ目（正面の直線部と南の面）
   for (let z = CT.z0 + CT.r + 0.1; z < CT.z1 - CT.r; z += 0.27) B.box('wood', 0x553620, 0.02, 0.72, 0.03, CT.x1 + 0.005, F + 0.5, z);
@@ -1567,7 +1758,7 @@ function counterSlab(inf, y0, h, mat, color) {
   const top = F + CT.h + 0.045;
   // 正面の上：返ってきた本の山、日付印と朱肉、カードの箱、呼び鈴
   const fx = CT.x1 - CT.d / 2;
-  for (let i = 0; i < 6; i++) B.box('plain', pick(BOOK_COLS), 0.3, 0.045, 0.22, fx + R(-0.02, 0.02), top + 0.023 + i * 0.045, -2.05, R(-0.15, 0.15));
+  for (let i = 0; i < 6; i++) B.at(fx + R(-0.015, 0.015), top + 0.019 + i * 0.037, -2.05, 0.22 + R(-0.12, 0.12), () => book(0, 0, 0, 0.035, R(0.2, 0.26), R(0.15, 0.18), PI / 2));
   B.block('wood', 0x9a7048, 0.22, 0.1, 0.4, fx, top, -2.85);
   for (let k = 0; k < 18; k++) B.box('plain', 0xefe9d6, 0.18, 0.08, 0.004, fx, top + 0.1, -3.02 + k * 0.019, 0, 0.2);
   B.cyl('metal', 0x2a2b2e, 0.025, 0.09, fx - 0.02, top + 0.045, -2.45); B.cyl('wood', 0x5a3c26, 0.02, 0.06, fx - 0.02, top + 0.12, -2.45);
@@ -1581,7 +1772,10 @@ function counterSlab(inf, y0, h, mat, color) {
   B.box('plain', 0xeee6d2, 0.36, 0.015, 0.26, 0.1, top + 0.008, sz, 0.1);
   B.cyl('wood', 0xd8a030, 0.006, 0.16, 0.3, top + 0.02, sz + 0.02, 0, 0.5, PI / 2);
   B.at(-0.4, top, sz, 0, () => { B.box('wood', 0x3a2618, 0.22, 0.12, 0.02, 0, 0.06, 0, 0, -0.2); B.box('plain', 0xf0ead8, 0.18, 0.08, 0.005, 0, 0.065, 0.012, 0, -0.2); });
-  B.cyl('plain', 0xa0603a, 0.06, 0.1, 0.5, top + 0.05, sz); B.sphere('plain', 0x3f6a3a, 0.1, 0.09, 0.1, 0.5, top + 0.17, sz);
+  plant(0.52, top, sz, 2, 0.9);
+  // 蜜柑の籠と、貸出しに来た人へのお茶
+  B.geo('wood', 0xa8804a, lathe([[0, 0], [0.09, 0], [0.13, 0.055], [0.135, 0.06], [0.125, 0.058], [0.085, 0.008], [0, 0.008]]), 0.78, top, sz - 0.02);
+  for (const [a, b, h] of [[0.05, 0.01, 0.01], [-0.045, 0.03, 0.01], [0, -0.05, 0.01], [-0.01, 0.0, 0.05], [0.045, 0.05, 0.012]]) mikan(0.78 + a, top + h, sz - 0.02 + b);
   // 司書の丸椅子
   const sx = -0.4, sz2 = -2.25;
   B.cyl('wood', 0x6a4528, 0.17, 0.04, sx, F + 0.6, sz2);
@@ -1596,7 +1790,7 @@ function counterSlab(inf, y0, h, mat, color) {
     B.box('metal', 0x2a2b2e, 0.32, 0.12, 0.04, -0.15, 0.89, -0.06, 0, -0.3);
     B.box('plain', 0xf0ead8, 0.2, 0.18, 0.004, -0.15, 0.95, -0.09, 0, -0.3);
     for (let k = 0; k < 5; k++) B.box('plain', pick([0xefe9d6, 0xe6dcc0]), 0.22, 0.004, 0.3, 0.3 + R(-0.03, 0.03), 0.752 + k * 0.004, R(-0.03, 0.03), R(-0.2, 0.2));
-    B.cyl('plain', 0xd8d0c0, 0.04, 0.08, 0.42, 0.79, 0.15);
+    teacup(0.42, 0.752, 0.15);
     B.block('wood', 0x6a4528, 0.4, 0.04, 0.4, -0.05, 0.44, 0.5);
     for (const [x, z] of [[-0.22, 0.33], [0.12, 0.33], [-0.22, 0.67], [0.12, 0.67]]) B.block('wood', 0x5a3c26, 0.035, 0.44, 0.035, x, 0, z);
   });
@@ -1638,6 +1832,14 @@ const texNews = textTex(512, 360, (g, w, h) => {
   g.fillStyle = 'rgba(40,36,32,0.35)'; g.fillRect(300, 100, 190, 40);
 });
 M.news = patch(new THREE.MeshStandardMaterial({ map: texNews, roughness: 0.95, side: THREE.DoubleSide }), { key: 'news' });
+texPage = textTex(512, 360, (g, w, h) => {
+  g.fillStyle = '#e4dac0'; g.fillRect(0, 0, w, h);
+  g.fillStyle = 'rgba(50,42,34,0.62)'; g.font = `400 11px ${SERIF}`; g.textBaseline = 'top';
+  const txt = '雪はまだ降りやまない汽笛が遠く谷をわたり窓のあかりがひとつまたひとつと消えていく';
+  for (const x0 of [26, 282]) for (let c = 0; c < 13; c++) for (let k = 0; k < 24; k++) if (!(c === 12 && k > 9)) g.fillText(txt[(c * 24 + k * 5 + x0) % txt.length], x0 + 192 - c * 15.5, 34 + k * 12);
+  const gr = g.createLinearGradient(w / 2 - 40, 0, w / 2 + 40, 0); gr.addColorStop(0, 'rgba(70,50,30,0)'); gr.addColorStop(0.5, 'rgba(70,50,30,0.55)'); gr.addColorStop(1, 'rgba(70,50,30,0)'); g.fillStyle = gr; g.fillRect(w / 2 - 40, 0, 80, h);
+});
+M.page = patch(new THREE.MeshStandardMaterial({ map: texPage, roughness: 0.95, side: THREE.DoubleSide }), { key: 'page' });
 const GEO_NEWS = new THREE.PlaneGeometry(0.56, 0.4).rotateX(-PI / 2);
 
 // --- だるまストーブ・やかん・煙突（天井の下を東へ、壁を抜けて外で立ち上がる） ---
@@ -1709,7 +1911,7 @@ const FLUE = { x: MAIN.x1 + 0.85, top: 7.05 };
 // --- 閲覧机：三人掛けの横長の折りたたみ机に、パイプ椅子 2 脚で一組。村に人が少ないので、組は少ない ---
 // ストーブの北に南北向きの本棚と一組（窓の前、新聞を広げる）、ストーブと書庫のあいだに二組。人の通り道（框から東へ、東の壁ぞいに書庫の戸へ）は空けておく
 useRng(471);
-const SETS = [[4.3, -3.7, 'news'], [2.75, 2.05], [4.95, 2.05]];   // [x, z]：机の中心。座る人は北を向く
+const SETS = [[4.3, -3.7, 'news'], [2.75, 2.05, 'read1'], [4.95, 2.05, 'read2']];   // [x, z, 机の上]：机の中心。座る人は北を向く
 const CHAIRS = [];
 function pipeChair(x, z, ry, col) {
   B.at(x, F, z, ry, () => {
@@ -1735,19 +1937,22 @@ function foldTable(x, z, kind) {
       B.box('metal', P, 0.035, 0.03, D - 0.05, lx, 0.015, 0);
       B.tube('metal', P, 0.008, V3(lx, 0.3, 0), V3(lx - s * 0.25, 0.64, 0));
     }
+    const ty = 0.7205;
     if (kind === 'news') {
-      // 広げた新聞と、綴じた新聞、湯呑み
-      B.geo('news', 0xffffff, GEO_NEWS, -0.22, 0.712, 0.02, 0, 0.08);
-      B.geo('news', 0xffffff, GEO_NEWS, 0.3, 0.713, -0.04, 0, -0.2);
-      B.box('wood', 0x3a2618, 0.03, 0.025, 0.42, -0.5, 0.725, 0.02);
-      B.cyl('plain', 0xd8d0c0, 0.035, 0.08, 0.45, 0.75, 0.17);
-    } else if (rnd() < 0.8) {
-      // 机の上：本、帳面、筆箱。空いている机もある
-      for (let k = 0; k < RI(1, 2); k++) {
-        const u = R(-0.7, 0.7);
-        if (rnd() < 0.5) { B.box('plain', 0xeee6d2, 0.3, 0.012, 0.21, u, 0.715, R(-0.05, 0.08), R(-0.2, 0.2)); B.box('plain', pick(BOOK_COLS), 0.31, 0.008, 0.22, u, 0.709, R(-0.05, 0.08)); }
-        else B.box('plain', pick(BOOK_COLS), 0.21, R(0.02, 0.06), 0.28, u, 0.72, R(-0.05, 0.05), R(-0.3, 0.3));
-      }
+      // 広げた新聞と、綴じた新聞、湯呑み、蜜柑の皮
+      B.geo('news', 0xffffff, GEO_NEWS, -0.35, ty + 0.002, 0.03, 0, 0.06);
+      B.geo('news', 0xffffff, GEO_NEWS, 0.42, ty + 0.002, -0.02, 0, -0.2);
+      B.box('wood', 0x5a3a24, 0.03, 0.025, 0.46, 0.13, ty + 0.012, -0.02, -0.2);
+      teacup(-0.02, ty, 0.12); mikan(0.03, ty, -0.12); mikan(0.1, ty, -0.16);
+    } else if (kind === 'read1') {
+      openBook(-0.5, ty, 0.06, 0.05, 0x2c4a6b);
+      B.at(-0.82, ty + 0.018, -0.02, 0.3, () => book(0, 0, 0, 0.034, 0.24, 0.17, PI / 2)); B.at(-0.8, ty + 0.05, -0.03, 0.1, () => book(0, 0, 0, 0.028, 0.21, 0.15, PI / 2));
+      B.box('plain', 0xe6decb, 0.21, 0.006, 0.29, -0.12, ty + 0.003, 0.02, -0.12); for (let k = 0; k < 9; k++) B.box('plain', 0x6a6a78, 0.15 - (k % 4) * 0.02, 0.001, 0.003, -0.12, ty + 0.0068, -0.08 + k * 0.022, -0.12);
+      B.cyl('wood', 0xc89a30, 0.004, 0.16, -0.02, ty + 0.01, 0.1, PI / 2, 0, 0.5); teacup(0.1, ty, -0.13, 0xb8c4c4);
+    } else {
+      openBook(0.5, ty, 0.06, -0.06, 0x7a2a24); teacup(0.74, ty, -0.08);
+      B.box('plain', 0x4a5a4a, 0.2, 0.035, 0.06, 0.14, ty + 0.018, -0.12, 0.2);   // 筆箱
+      B.at(-0.5, ty + 0.018, -0.05, -0.4, () => book(0, 0, 0, 0.034, 0.25, 0.18, PI / 2));   // 誰かの読みさし
     }
   });
 }
@@ -1769,6 +1974,36 @@ function foldTable(x, z, kind) {
     B.box('plain', 0x8a3a2a, 0.3, 0.03, 0.32, 0, 0.485, 0.3);   // 座布団
   });
 }
+
+// 煙突から東の棚へ渡した紐に、手ぬぐいと靴下と手袋。乾くのを待つ
+{
+  const a = V3(STOVE.x + 0.06, F + 1.98, STOVE.z - 0.24), b = V3(IN.x1 - 0.04, F + 2.3, -1.35), at = (t) => a.clone().lerp(b, t).setY(lerp(a.y, b.y, t) - Math.sin(t * PI) * 0.1);
+  for (let i = 0; i < 12; i++) B.tube('plain', 0xb8a888, 0.004, at(i / 12), at((i + 1) / 12));
+  const ry = -Math.atan2(b.z - a.z, b.x - a.x);
+  const hang = (t, fn) => { const q = at(t); B.at(q.x, q.y, q.z, ry, fn); };
+  hang(0.24, () => { B.box('plain', 0xd8d8cc, 0.3, 0.42, 0.008, 0, -0.21, 0.008); for (const y of [-0.08, -0.36]) B.box('plain', 0x3a5a8a, 0.302, 0.02, 0.01, 0, y, 0.008); });
+  for (const [t, c] of [[0.41, 0x6a4a3a], [0.455, 0x6a4a3a], [0.6, 0xb0a890], [0.645, 0xb0a890]]) hang(t, () => { B.geo('plain', c, taper(0.032, 0.036, 0.2), 0, -0.1, 0); B.sphere('plain', c, 0.034, 0.034, 0.075, 0, -0.21, 0.035); B.box('wood', 0xc8a868, 0.01, 0.05, 0.02, 0, 0.0, 0); });
+  for (const [t, c] of [[0.76, 0xa8332a], [0.8, 0xa8332a]]) hang(t, () => { B.sphere('plain', c, 0.045, 0.075, 0.018, 0, -0.12, 0); B.sphere('plain', c, 0.015, 0.03, 0.014, 0.045, -0.1, 0); B.geo('plain', 0xd8d0b8, taper(0.034, 0.034, 0.045), 0, -0.035, 0); });
+}
+// 南の壁の窓のあいだに、小さな張り紙と寒暖計
+{
+  const tex = textTex(384, 256, (g, w, h) => {
+    const sheet = (x, bg, title, sub, art) => { g.fillStyle = bg; g.fillRect(x, 0, 192, h); art(x); g.fillStyle = '#2a2018'; g.font = `700 30px ${SERIF}`; g.textAlign = 'center'; g.fillText(title, x + 96, 196); g.font = `400 16px ${SERIF}`; g.fillText(sub, x + 96, 226); };
+    sheet(0, '#d8cba8', '冬のおはなし会', '毎週土曜　ストーブの前で', (x) => { g.fillStyle = '#2a4060'; g.fillRect(x + 16, 16, 160, 140); g.fillStyle = '#e8e4d8'; g.beginPath(); g.ellipse(x + 96, 160, 90, 34, 0, PI, TAU); g.fill(); g.fillStyle = '#e8b860'; g.fillRect(x + 80, 104, 32, 26); g.fillStyle = '#e8e4d8'; g.beginPath(); g.moveTo(x + 70, 106); g.lineTo(x + 96, 80); g.lineTo(x + 122, 106); g.fill(); for (let i = 0; i < 40; i++) { g.beginPath(); g.arc(x + R(20, 172), R(20, 130), R(1, 3), 0, TAU); g.fill(); } });
+    sheet(192, '#cfc6b4', '火の用心', '帰る前に　もう一度', (x) => { g.fillStyle = '#a8301f'; g.beginPath(); g.moveTo(x + 96, 24); g.bezierCurveTo(x + 160, 90, x + 140, 150, x + 96, 152); g.bezierCurveTo(x + 50, 150, x + 34, 100, x + 70, 74); g.bezierCurveTo(x + 76, 90, x + 90, 80, x + 96, 24); g.fill(); });
+  });
+  M.poster = patch(new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95 }), { key: 'poster' });
+  [[2.375, 0], [3.575, 1]].forEach(([x, k]) => {
+    const g = new THREE.PlaneGeometry(0.3, 0.4), uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setX(i, (uv.getX(i) + k) / 2);
+    B.geo('poster', 0xffffff, g, x, 2.02 + k * 0.05, IN.z1 - 0.006, 0, PI, k ? 0.02 : -0.015);
+  });
+  B.at(4.75, 2.0, IN.z1 - 0.01, PI, () => { B.box('wood', 0xcab892, 0.09, 0.42, 0.014, 0, 0, 0); B.box('plain', 0xe8e4d8, 0.03, 0.34, 0.004, 0, 0, 0.009); B.box('plain', 0xb02a22, 0.008, 0.2, 0.004, 0, -0.06, 0.012); B.sphere('plain', 0xb02a22, 0.014, 0.014, 0.008, 0, -0.165, 0.012); });
+}
+// カウンターの奥の棚に、真空管のラジオ（目盛りだけ灯っている）
+B.at(0.62, F + CT.h + 0.045, CT.z0 + 0.2, PI - 0.25, () => {
+  B.add('wood', snowSlab(0.36, 0.24, 0.17, 0.03), 0x7a4a28, 0, 0.12, 0, 1, 1, 1); B.box('plain', 0xb09868, 0.17, 0.17, 0.01, -0.07, 0.125, 0.084); for (let k = 0; k < 8; k++) B.box('plain', 0x7a6438, 0.17, 0.004, 0.012, -0.07, 0.05 + k * 0.021, 0.085);
+  B.box('glow', [1.0, 0.55, 0.16], 0.1, 0.04, 0.006, 0.09, 0.17, 0.086); for (const u of [0.06, 0.12]) B.cyl('plain', 0xd8ccb0, 0.016, 0.02, u, 0.08, 0.092, PI / 2);
+});
 
 const LAMPS = [[2.8, -2.2, false], [5.8, -2.2], [2.8, 1.8], [5.8, 1.8]];   // 天井にじかに付けた蛍光灯（一つは節約のために消してある）
 // --- 閲覧室の飾り：天井の照明の台座、額（町の古地図、扁額）、柱時計、横断幕、窓辺の鉢植え ---
@@ -1812,8 +2047,7 @@ useRng(481);
   banner.position.set((STK_DOOR.x0 + STK_DOOR.x1) / 2 + 0.2, 2.95, IN.z1 - 0.02); banner.rotation.y = PI; scene.add(banner);
   // 窓辺の鉢植え（東の窓の下の棚の上、北の窓台）
   for (const [x, y, z] of [[IN.x1 - 0.18, F + 0.76, -2.5], [IN.x1 - 0.18, F + 0.76, 0.9], [3.6, 1.29, IN.z0 + 0.04], [5.0, 1.29, IN.z0 + 0.04]]) {
-    B.cyl('plain', 0xa0603a, 0.07, 0.12, x, y + 0.06, z);
-    B.sphere('plain', pick([0x3f6a3a, 0x4a7a3a, 0x5a6a2a]), 0.12, 0.11, 0.12, x, y + 0.2, z);
+    plant(x, y, z, (x * 7 | 0) % 3);
   }
   // 天井を這う電線と碍子、壁のスイッチ
   const wire = (a, b) => {
@@ -1924,8 +2158,7 @@ const WALLZ = 0.15;
 const WDOORS = [[-2.2, -1.5, 0.0], [-4.3, -3.5, 0.35], [-6.9, -6.1, 1.3]];   // 廊下からの戸口 [x0, x1, 開き具合]
 {
   const WF = WING.floor, WW = C.wingWall;
-  B.block('wood', 0x5e3f28, WIN_.x1 - WIN_.x0, 0.1, WIN_.z1 - WIN_.z0, (WIN_.x0 + WIN_.x1) / 2, WF - 0.1, (WIN_.z0 + WIN_.z1) / 2);
-  for (let z = WIN_.z0 + 0.15; z < WIN_.z1; z += 0.15) B.box('wood', 0x4a3020, WIN_.x1 - WIN_.x0, 0.004, 0.006, (WIN_.x0 + WIN_.x1) / 2, WF + 0.001, z);
+  B.block('floor', 0x7a553a, WIN_.x1 - WIN_.x0, 0.1, WIN_.z1 - WIN_.z0, (WIN_.x0 + WIN_.x1) / 2, WF - 0.1, (WIN_.z0 + WIN_.z1) / 2);
   B.box('wood', 0x7a5c40, WIN_.x1 - WIN_.x0, 0.04, WIN_.z1 - WIN_.z0, (WIN_.x0 + WIN_.x1) / 2, WING.ceil + 0.02, (WIN_.z0 + WIN_.z1) / 2);
   for (let x = WIN_.x0 + 0.45; x < WIN_.x1; x += 0.45) B.box('wood', 0x5a3c26, 0.035, 0.03, WIN_.z1 - WIN_.z0, x, WING.ceil - 0.015, (WIN_.z0 + WIN_.z1) / 2);
   // 廊下との仕切り（戸口つき）と、部屋どうしの仕切り
@@ -1958,7 +2191,7 @@ const WDOORS = [[-2.2, -1.5, 0.0], [-4.3, -3.5, 0.35], [-6.9, -6.1, 1.3]];   // 
   B.cyl('plain', 0x5a7a9a, 0.15, 0.3, -7.45, WF + 0.15, 0.65); B.tube('wood', 0x9a8060, 0.015, V3(-7.45, WF + 0.1, 0.65), V3(-7.3, WF + 1.3, 0.85));
   B.block('plain', 0xb59a6e, 0.45, 0.35, 0.35, -5.6, WF, 0.7, 0.2); B.block('plain', 0xa88a5c, 0.4, 0.3, 0.3, -5.6, WF + 0.35, 0.7, -0.1);
   for (const x of [-3.0, -2.75]) { B.cyl('metal', C.brass, 0.012, 0.08, x, WF + 1.75, WIN_.z1 - 0.04, PI / 2); }
-  B.add('plain', GEO.cone, 0x4a4a52, -3.0, WF + 1.35, WIN_.z1 - 0.12, 0.32, 0.7, 0.18, 0, 0, 0);
+  hangingCoat(-3.0, WF + 1.75, WIN_.z1 - 0.1, PI, 0x4a4a52);
   B.tube('metal', 0x1a1a1a, 0.007, V3(WIN_.x0 + 0.1, WING.ceil - 0.06, WALLZ + 0.07), V3(WIN_.x1 - 0.05, WING.ceil - 0.06, WALLZ + 0.07));
   for (let x = WIN_.x0 + 0.4; x < WIN_.x1; x += 0.6) B.cyl('plain', 0xf2efe6, 0.02, 0.04, x, WING.ceil - 0.06, WALLZ + 0.07, PI / 2);
   // 便所：白い便器と、手洗いの水道
@@ -2612,8 +2845,11 @@ B.build(scene);
   M.glass.emissive = new THREE.Color(0, 0, 0);
 }
 {
-  const mat = patch(new THREE.MeshStandardMaterial({ map: texSpine, roughness: 0.75 }), { key: 'book' });
-  const im = new THREE.InstancedMesh(GEO.box, mat, BOOKS.length);
+  // 背だけに文字、天と地と小口は紙の断面（表紙の厚みを残す）、表紙は無地に布の目
+  const mat = patch(new THREE.MeshStandardMaterial({ roughness: 0.7 }), { book: true });
+  const im = new THREE.InstancedMesh(GEO.box.clone(), mat, BOOKS.length);
+  const sty = new Float32Array(BOOKS.length); for (let i = 0; i < sty.length; i++) sty[i] = Math.floor(hash2(i, 91) * 16);
+  im.geometry.setAttribute('aSty', new THREE.InstancedBufferAttribute(sty, 1));
   BOOKS.forEach((b, i) => { im.setMatrixAt(i, b.m); im.setColorAt(i, b.c); });
   im.instanceMatrix.needsUpdate = true; im.instanceColor.needsUpdate = true;
   im.computeBoundingSphere(); im.castShadow = im.receiveShadow = true;
@@ -2639,45 +2875,71 @@ function makePerson(o) {
   const mat = o.clip ? M.plainClip : M.plain;
   const root = new THREE.Group(), body = new THREE.Group();
   root.add(body);
-  const pb = new Builder();
-  pb.add('plain', GEO.torso, o.coat, 0, 1.14, 0, 0.42, 0.62, 0.27);
-  if (o.long !== false) pb.add('plain', GEO.torso, o.coat, 0, 0.76, 0, 0.46, 0.34, 0.3);
-  pb.sphere('plain', o.coat, 0.21, 0.08, 0.13, 0, 1.43, 0);
+  const pb = new Builder(), sit = !!o.sit, coat = o.coat, dark = toColor(coat).multiplyScalar(0.62), light = toColor(coat).multiplyScalar(1.18);
+  // 胴：肩から裾までの外套。前の合わせ、襟、ボタン、ポケット
+  const hem = sit ? 0.8 : o.long === false ? 0.82 : 0.6;
+  const prof = sit || o.long === false
+    ? [[0.0, hem], [0.185, hem], [0.19, 0.86], [0.172, 1.0], [0.178, 1.15], [0.192, 1.29], [0.18, 1.38], [0.12, 1.445], [0.06, 1.47], [0, 1.47]]
+    : [[0.0, hem + 0.02], [0.225, hem], [0.228, hem + 0.02], [0.2, 0.84], [0.172, 1.0], [0.178, 1.15], [0.192, 1.29], [0.18, 1.38], [0.12, 1.445], [0.06, 1.47], [0, 1.47]];
+  pb.add('plain', lathe(prof, 24), coat, 0, 0, 0, 1.12, 1, 0.72);
+  pb.geo('plain', light, new THREE.TorusGeometry(0.075, 0.026, 8, 18), 0, 1.46, 0.004, PI / 2 + 0.18);
+  for (let k = 0; k < (hem > 0.7 ? 4 : 5); k++) { const y = 1.33 - k * 0.12; pb.sphere('plain', dark, 0.011, 0.011, 0.007, 0.018, y, 0.138 - 0.006 * Math.abs(k - 1), GEO.sphLo); }
+  if (!sit) for (const sd of [-1, 1]) pb.box('plain', dark, 0.08, 0.012, 0.014, sd * 0.11, 0.98, 0.112, sd * 0.45);
   if (o.scarf) {
-    pb.geo('plain', o.scarf, new THREE.TorusGeometry(0.085, 0.045, 6, 14), 0, 1.47, 0, PI / 2, 0, 0);
-    pb.box('plain', o.scarf, 0.07, 0.3, 0.03, 0.06, 1.3, 0.14, 0, 0, 0.1);
+    pb.geo('plain', o.scarf, new THREE.TorusGeometry(0.082, 0.036, 8, 20), 0, 1.485, 0.004, PI / 2 + 0.12, 0, 0);
+    pb.box('plain', o.scarf, 0.068, 0.3, 0.022, 0.055, 1.31, 0.147, 0, 0.08, 0.06);
+    for (let k = 0; k < 5; k++) pb.box('plain', o.scarf, 0.006, 0.04, 0.008, 0.03 + k * 0.0135, 1.145, 0.146);
   }
-  if (o.apron) pb.box('plain', o.apron, 0.3, 0.55, 0.02, 0, 0.95, 0.15);
-  if (o.bag) pb.box('plain', o.bag, 0.08, 0.28, 0.3, 0.24, 0.98, 0, 0, 0, 0.05);
+  if (o.apron) { pb.box('plain', o.apron, 0.27, 0.46, 0.012, 0, sit ? 1.0 : 0.95, 0.142); pb.box('plain', o.apron, 0.18, 0.2, 0.012, 0, 1.24, 0.143); }
+  if (o.bag) { pb.add('plain', snowSlab(0.09, 0.26, 0.3, 0.035), o.bag, 0.27, 0.95, 0, 1, 1, 1); pb.tube('plain', o.bag, 0.012, new THREE.Vector3(0.26, 1.06, 0), new THREE.Vector3(-0.1, 1.44, 0.03)); }
   const torso = new THREE.Mesh(pb.geometry('plain'), mat); body.add(torso);
-  const hb = new Builder();
-  hb.sphere('plain', o.skin ?? 0xe0b496, 0.1, 0.115, 0.105, 0, 0, 0.005);
-  hb.sphere('plain', o.hair ?? 0x2a2018, 0.108, 0.1, 0.108, 0, 0.03, -0.018);
-  if (o.bun) hb.sphere('plain', o.hair ?? 0x2a2018, 0.05, 0.05, 0.05, 0, 0.06, -0.11);
-  if (o.hat) { hb.sphere('plain', o.hat, 0.116, 0.085, 0.116, 0, 0.065, -0.005); hb.sphere('plain', o.pom ?? o.hat, 0.035, 0.035, 0.035, 0, 0.16, -0.01); }
-  if (o.glasses) hb.box('plain', 0x111111, 0.17, 0.02, 0.02, 0, 0.01, 0.1);
+  // 頭：頬から顎へすぼまる顔、鼻と耳、伏せがちの目、髪
+  const hb = new Builder(), skin = o.skin ?? 0xd8a686, hair = o.hair ?? 0x2a2018, blush = toColor(skin).multiply(new THREE.Color(1, 0.72, 0.68));
+  hb.geo('plain', skin, lathe([[0, -0.118], [0.032, -0.116], [0.058, -0.095], [0.082, -0.045], [0.092, 0.01], [0.09, 0.05], [0.07, 0.092], [0.035, 0.115], [0, 0.118]], 22), 0, 0, 0);
+  hb.geo('plain', skin, taper(0.045, 0.042, 0.09), 0, -0.13, -0.012);
+  hb.sphere('plain', skin, 0.012, 0.018, 0.016, 0, -0.018, 0.094); hb.box('plain', 0x8a4a40, 0.028, 0.004, 0.004, 0, -0.058, 0.08);
+  for (const sd of [-1, 1]) {
+    hb.sphere('plain', skin, 0.012, 0.024, 0.016, sd * 0.093, -0.008, -0.006); hb.sphere('plain', 0x1a1410, 0.0085, 0.007, 0.005, sd * 0.034, 0.008, 0.086, GEO.sphLo);
+    hb.box('plain', hair, 0.03, 0.005, 0.005, sd * 0.034, 0.032, 0.087, sd * 0.3, 0, sd * -0.02); hb.sphere('plain', blush, 0.018, 0.013, 0.006, sd * 0.05, -0.028, 0.076);
+  }
+  hb.sphere('plain', hair, 0.102, 0.088, 0.1, 0, 0.044, -0.016); hb.sphere('plain', hair, 0.096, 0.1, 0.075, 0, -0.004, -0.038);
+  for (let k = 0; k < 9; k++) { const u = k / 8 * 2 - 1; hb.add('plain', GEO.sphLo, hair, u * 0.076, 0.066 - 0.012 * u * u, 0.074 - 0.044 * u * u, 0.017, 0.034, 0.016, -0.5, u * 0.9, 0.35 - u * 0.2); }
+  if (o.bun) hb.sphere('plain', hair, 0.045, 0.042, 0.042, 0, 0.055, -0.125);
+  if (o.hat) {
+    hb.sphere('plain', o.hat, 0.112, 0.1, 0.112, 0, 0.066, -0.008); hb.geo('plain', toColor(o.hat).multiplyScalar(0.8), new THREE.TorusGeometry(0.099, 0.019, 8, 24), 0, 0.05, -0.006, PI / 2 - 0.12);
+    hb.sphere('plain', o.pom ?? o.hat, 0.032, 0.03, 0.032, 0, 0.18, -0.012);
+  }
+  if (o.glasses) for (const sd of [-1, 1]) { hb.geo('plain', 0x1a1612, new THREE.TorusGeometry(0.021, 0.0028, 5, 16), sd * 0.034, 0.006, 0.098); hb.box('plain', 0x1a1612, 0.003, 0.004, 0.095, sd * 0.078, 0.01, 0.05); }
+  if (o.glasses) hb.box('plain', 0x1a1612, 0.026, 0.003, 0.004, 0, 0.01, 0.1);
   const head = new THREE.Mesh(hb.geometry('plain'), mat);
-  const neck = new THREE.Group(); neck.position.y = 1.47; neck.add(head); head.position.y = 0.13; body.add(neck);
+  const neck = new THREE.Group(); neck.position.y = 1.47; neck.add(head); head.position.y = 0.155; body.add(neck);
+  // 腕：外の g の角度を、肩と肘に分けて曲げる（bendArms）
+  const elbows = [];
   const arms = [-1, 1].map((sd) => {
-    const g = new THREE.Group(); g.position.set(sd * 0.23, 1.4, 0);
-    const ab = new Builder();
-    ab.add('plain', GEO.cyl, o.coat, 0, -0.27, 0, 0.1, 0.55, 0.1);
-    ab.sphere('plain', o.glove ?? o.skin ?? 0xe0b496, 0.048, 0.058, 0.048, 0, -0.57, 0);
-    g.add(new THREE.Mesh(ab.geometry('plain'), mat)); body.add(g); return g;
+    const g = new THREE.Group(); g.position.set(sd * 0.172, 1.385, 0);
+    const upper = new THREE.Group(); g.add(upper);
+    const ab = new Builder(); ab.sphere('plain', coat, 0.06, 0.06, 0.06, 0, 0, 0); ab.geo('plain', coat, taper(0.05, 0.06, 0.28), 0, -0.14, 0); ab.sphere('plain', coat, 0.051, 0.051, 0.051, 0, -0.28, 0);
+    upper.add(new THREE.Mesh(ab.geometry('plain'), mat));
+    const fore = new THREE.Group(); fore.position.y = -0.28; upper.add(fore);
+    const fb = new Builder(), hand = o.glove ?? skin;
+    fb.geo('plain', coat, taper(0.043, 0.05, 0.22), 0, -0.11, 0); fb.geo('plain', dark, taper(0.046, 0.046, 0.035), 0, -0.21, 0);
+    fb.sphere('plain', hand, 0.024, 0.05, 0.036, 0, -0.268, 0.004); fb.sphere('plain', hand, 0.011, 0.028, 0.012, -sd * 0.018, -0.25, 0.03, GEO.sphLo);
+    fore.add(new THREE.Mesh(fb.geometry('plain'), mat)); body.add(g); elbows.push({ g, upper, fore }); return g;
   });
   const legs = [-1, 1].map((sd) => {
-    const hip = new THREE.Group(); hip.position.set(sd * 0.1, 0.88, 0);
-    const tb = new Builder(); tb.add('plain', GEO.cyl, o.pants, 0, -0.21, 0, 0.13, 0.44, 0.13);
+    const hip = new THREE.Group(); hip.position.set(sd * 0.09, 0.88, 0);
+    const tb = new Builder(); tb.geo('plain', o.pants, taper(0.06, 0.082, 0.44), 0, -0.21, 0); tb.sphere('plain', o.pants, 0.06, 0.06, 0.062, 0, -0.42, 0.002);
+    if (sit) tb.geo('plain', coat, taper(0.1, 0.105, 0.22), 0, -0.1, 0);   // 膝にかかる外套の裾
     hip.add(new THREE.Mesh(tb.geometry('plain'), mat));
     const knee = new THREE.Group(); knee.position.y = -0.42; hip.add(knee);
-    const sb = new Builder(); sb.add('plain', GEO.cyl, o.pants, 0, -0.19, 0, 0.11, 0.38, 0.11);
-    sb.box('plain', o.boots ?? 0x1c1a18, 0.11, 0.1, 0.24, 0, -0.41, 0.04);
+    const sb = new Builder(), bt = o.boots ?? 0x1c1a18; sb.geo('plain', o.pants, taper(0.048, 0.058, 0.3), 0, -0.15, 0);
+    sb.geo('plain', bt, taper(0.052, 0.062, 0.2), 0, -0.31, 0); sb.sphere('plain', bt, 0.05, 0.048, 0.125, 0, -0.405, 0.045); sb.box('plain', 0x14110e, 0.09, 0.022, 0.235, 0, -0.445, 0.042);
     knee.add(new THREE.Mesh(sb.geometry('plain'), mat)); body.add(hip);
     return { hip, knee };
   });
   if (o.umbrella) {
     const ub = new Builder();
-    ub.tube('plain', 0x222222, 0.012, new THREE.Vector3(0.16, 1.05, 0.22), new THREE.Vector3(0.1, 2.05, 0.1));
+    ub.tube('plain', 0x222222, 0.012, new THREE.Vector3(0.24, 0.98, 0.36), new THREE.Vector3(0.1, 2.05, 0.1));
     for (let i = 0; i < 8; i++) { const a = (i / 8) * TAU; ub.tube('plain', 0xcfd8e0, 0.006, new THREE.Vector3(0.1, 2.12, 0.1), new THREE.Vector3(0.1 + Math.cos(a) * 0.52, 1.88, 0.1 + Math.sin(a) * 0.52)); }
     const ug = new THREE.Mesh(ub.geometry('plain'), mat); body.add(ug);
     const canopy = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.26, 16, 1, true).translate(0.1, 2.0, 0.1), o.clip ? M.vinylClip : M.vinyl);
@@ -2688,7 +2950,7 @@ function makePerson(o) {
   }
   root.traverse((m) => { if (m.isMesh) { m.castShadow = true; m.receiveShadow = true; } });
   scene.add(root);
-  const p = { root, body, neck, arms, legs, o, umbrella: !!o.umbrella };
+  const p = { root, body, neck, arms, elbows, legs, o, umbrella: !!o.umbrella };
   PEOPLE.push(p);
   return p;
 }
@@ -2705,6 +2967,10 @@ function glance(seed, T, period = 4.5, amp = 0.5) {
   const t = T / period + seed * 0.37, k = Math.floor(t), f = t - k;
   const a = (hash2(k, seed * 31) - 0.5) * 2 * amp, b = (hash2(k - 1, seed * 31) - 0.5) * 2 * amp;
   return b + (a - b) * smooth(0, 0.3, f);
+}
+// 腕に与えた角度を、肩で半分、肘で残りに分ける。まっすぐ下ろしても肘は少し曲がる
+function bendArms() {
+  for (const p of PEOPLE) for (const { g, upper, fore } of p.elbows) { const a = g.rotation.x; upper.rotation.x = a < 0 ? -a * 0.5 : 0; fore.rotation.x = -0.2 + Math.min(0, a) * 0.78; }
 }
 function poseWalk(p, ph, amp) {
   const a = Math.sin(ph) * 0.5 * amp;
@@ -2794,16 +3060,16 @@ const SEATED = [];
 }
 // 座っている人：ストーブにあたる老人、窓の前で新聞を読む人、書庫の側の机に二人
 {
-  const old = makePerson({ coat: 0x5a4a3a, pants: 0x3a3a3a, hair: 0xd8d4cc, hat: 0x3a3a3a, scarf: 0x8a3a2a });
+  const old = makePerson({ coat: 0x5a4a3a, pants: 0x3a3a3a, hair: 0xd8d4cc, hat: 0x3a3a3a, scarf: 0x8a3a2a, sit: true });
   old.root.position.set(STOVE.x - 0.22, F + 0.47 - 0.88, STOVE.z + 0.96); old.root.rotation.y = PI - 0.25; poseSit(old, -1.15);
-  old.arms[0].rotation.z = 0.25; old.arms[1].rotation.z = -0.25;
+  old.arms[0].rotation.z = 0.12; old.arms[1].rotation.z = -0.12;
   SEATED.push({ p: old, fn: (p, T) => { p.neck.rotation.x = 0.25 + Math.sin(T * 0.35) * 0.12; p.neck.rotation.y = glance(11, T, 7, 0.4); p.arms[0].rotation.x = -1.15 + Math.sin(T * 0.8) * 0.06; p.arms[1].rotation.x = -1.15 + Math.sin(T * 0.8 + 1) * 0.06; } });
   const sit = (ci, o) => { const [x, z] = CHAIRS[ci]; const q = makePerson(o); q.root.position.set(x, F + 0.47 - 0.88, z - 0.05); q.root.rotation.y = PI; return q; };
-  const r3 = sit(0, { coat: 0x5a3a4a, pants: 0x2a2a30, hair: 0x9a9a9a, scarf: 0x6a8aa0, glasses: true }); poseSit(r3, -0.9);
+  const r3 = sit(0, { coat: 0x5a3a4a, pants: 0x2a2a30, hair: 0x9a9a9a, scarf: 0x6a8aa0, glasses: true, sit: true }); poseSit(r3, -0.9);
   SEATED.push({ p: r3, fn: (p, T) => { p.neck.rotation.x = 0.45 + glance(37, T, 6, 0.15); p.neck.rotation.y = glance(41, T, 5, 0.35); } });
-  const r1 = sit(2, { coat: 0x2f4a6a, pants: 0x2a2a30, hair: 0x1a1410, glasses: true }); poseSit(r1, -1.0);
+  const r1 = sit(2, { coat: 0x2f4a6a, pants: 0x2a2a30, hair: 0x1a1410, glasses: true, sit: true }); poseSit(r1, -1.0);
   SEATED.push({ p: r1, fn: (p, T) => { const up = glance(23, T, 9, 1) > 0.75 ? 1 : 0; p.neck.rotation.x = 0.45 - up * 0.55; p.neck.rotation.y = up * 0.5; } });
-  const r2 = PAGE_P = sit(5, { coat: 0xb8a070, pants: 0x4a3a2a, hair: 0x4a2a1a, bun: true }); poseSit(r2, -1.05);
+  const r2 = PAGE_P = sit(5, { coat: 0xb8a070, pants: 0x4a3a2a, hair: 0x4a2a1a, bun: true, sit: true }); poseSit(r2, -1.05);
   SEATED.push({ p: r2, fn: (p, T) => {
     const k = Math.max(0, Math.sin(T * 0.9)) ** 8; // ときどき頁をめくる
     p.arms[1].rotation.z = -0.1 - k * 0.6; p.arms[1].rotation.x = -1.05 - k * 0.2; p.neck.rotation.x = 0.5;
@@ -2836,32 +3102,46 @@ let catBody;
   zb.add('plain', snowSlab(0.52, 0.075, 0.52, 0.036), 0x7a3428, CX, F + 0.035, CZ, 1, 1, 1, 0, 0.3, 0);
   zb.build(scene);
   const g = new THREE.Group(); g.position.set(CX, F + 0.05, CZ); g.rotation.y = -1.0; scene.add(g);
-  // 茶トラの毛並み：体の軸に沿った縞を、頂点の濃淡で
-  const fur = (rx, ry, rz, stripes, belly = 0.4) => {
-    const e = new THREE.SphereGeometry(1, 40, 24), P = e.attributes.position, t = new Float32Array(P.count * 3);
+  // 茶トラの毛並み：縞は上のほうだけに出て、腹と口もとは白い
+  const CAT = 0xc98a4a;
+  const tintAt = (t, i, st, up, n) => {
+    const w = 1 - smooth(-0.7, -0.35, up), k = (1 - 0.42 * st) * (0.95 + 0.16 * n);
+    t[i * 3] = lerp(k, 1.1, w * 0.6); t[i * 3 + 1] = lerp(k * (1 - 0.1 * st), 1.4, w * 0.6); t[i * 3 + 2] = lerp(k * (1 - 0.2 * st), 2.2, w * 0.6);
+  };
+  const fur = (rx, ry, rz, stripes) => {
+    const e = new THREE.SphereGeometry(1, 32, 20), P = e.attributes.position, t = new Float32Array(P.count * 3);
     for (let i = 0; i < P.count; i++) {
       const x = P.getX(i), y = P.getY(i), z = P.getZ(i), n = fbm(x * 5 + 3, z * 5 + y * 3);
-      const st = smooth(0.15, 0.65, Math.sin(x * stripes + n * 1.6 + Math.abs(z) * 0.8)) * smooth(-0.35, 0.2, y);
-      const b = 1 - smooth(-0.75, -0.3, y), k = 1 - 0.55 * st + 0.08 * n;
-      t[i * 3] = lerp(k, 1.1, b * belly); t[i * 3 + 1] = lerp(k * (1 - 0.12 * st), 1.4, b * belly); t[i * 3 + 2] = lerp(k * (1 - 0.25 * st), 2.2, b * belly);
-      const w = 1 + 0.02 * n; P.setXYZ(i, x * rx * w, y * ry * w, z * rz * w);
+      tintAt(t, i, smooth(0.35, 0.8, Math.sin(x * stripes + n)) * smooth(0.1, 0.5, y), y, n); P.setXYZ(i, x * rx, y * ry, z * rz);
     }
     e.setAttribute('tint', new THREE.BufferAttribute(t, 3)); e.computeVertexNormals(); return e;
   };
-  const CAT = 0xc98a4a, cb = new Builder();
-  cb.geo('plain', CAT, fur(0.185, 0.115, 0.15, 15), 0, 0.1, 0);                    // 背から腰
-  cb.geo('plain', CAT, fur(0.12, 0.1, 0.115, 13), -0.08, 0.095, 0.055, 0, 0.7);    // 丸めた腿
-  cb.geo('plain', CAT, fur(0.105, 0.095, 0.1, 12), 0.105, 0.09, 0.05, 0, -0.6);    // 肩
-  catBody = new THREE.Mesh(cb.geometry('plain'), M.plain); g.add(catBody);
+  // 丸まった体：腰から肩まで、背骨が一つの弧を描く
+  const curl = (() => {
+    const NS = 72, NP = 28, e = new THREE.PlaneGeometry(1, 1, NP, NS), P = e.attributes.position, t = new Float32Array(P.count * 3);
+    for (let a = 0; a <= NS; a++) for (let b = 0; b <= NP; b++) {
+      const i = a * (NP + 1) + b, u = a / NS, ph = b / NP * TAU, ang = lerp(PI * 0.7, PI * 2.2, u), end = Math.sqrt(Math.max(0, 1 - Math.abs(u * 2 - 1) ** 7));
+      const n = fbm(u * 26, Math.cos(ph) * 2.5 + 7), rr = (0.088 + 0.02 * Math.sin(u * PI) + 0.012 * Math.exp(-(((u - 0.2) / 0.13) ** 2)) + 0.003 * n) * end;
+      const rad = 0.088 + Math.cos(ph) * rr, y = 0.088 + Math.sin(ph) * rr * 0.92; P.setXYZ(i, Math.cos(ang) * rad * 1.12, y, Math.sin(ang) * rad);
+      const up = Math.sin(ph), st = Math.max(smooth(0.45, 0.85, Math.sin(u * 62 + n * 2.2 + Math.cos(ph) * 0.8)) * smooth(-0.35, 0.25, up), smooth(0.16, 0.05, Math.abs(ph - PI * 0.42)) * 0.9);
+      tintAt(t, i, st, up, n);
+    }
+    e.setAttribute('tint', new THREE.BufferAttribute(t, 3)); e.computeVertexNormals(); return e;
+  })();
+  const cb = new Builder();
+  cb.geo('cat', CAT, curl, 0, 0, 0);
+  M.cat = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide }), { key: 'cat' });
+  catBody = new THREE.Mesh(cb.geometry('cat'), M.cat); g.add(catBody);
   const hb = new Builder();
   // 頭は前足にのせて、しっぽは体の前へ巻く
-  hb.at(0.085, 0.085, 0.165, 0.35, () => {
-    hb.geo('plain', CAT, fur(0.07, 0.06, 0.066, 34, 0.7), 0, 0, 0);
+  hb.at(0.085, 0.09, 0.165, 0.35, () => {
+    hb.top.scale(V3(1.18, 1.18, 1.18));
+    hb.geo('plain', CAT, fur(0.068, 0.058, 0.064, 30), 0, 0, 0);
     hb.sphere('plain', 0xf0e2cc, 0.03, 0.02, 0.022, 0, -0.022, 0.055);
     hb.sphere('plain', 0xb06a5a, 0.008, 0.006, 0.006, 0, -0.01, 0.075);
     for (const sd of [-1, 1]) {
-      hb.add('plain', GEO.cone, CAT, sd * 0.042, 0.06, -0.005, 0.044, 0.055, 0.026, -0.15, 0, -sd * 0.32);
-      hb.add('plain', GEO.cone, 0xd8a08a, sd * 0.041, 0.055, 0.004, 0.026, 0.038, 0.016, -0.15, 0, -sd * 0.32);
+      hb.add('plain', GEO.cone, CAT, sd * 0.04, 0.058, -0.005, 0.056, 0.05, 0.034, -0.15, 0, -sd * 0.3);
+      hb.add('plain', GEO.cone, 0xd8a08a, sd * 0.039, 0.054, 0.006, 0.034, 0.034, 0.024, -0.15, 0, -sd * 0.3);
       hb.box('plain', 0x4a2a18, 0.02, 0.003, 0.004, sd * 0.028, 0.006, 0.063, sd * 0.35, 0, -sd * 0.18);   // つむった目
     }
   });
@@ -3570,11 +3850,11 @@ const VIEWS = [
   { no: '三', name: '玄関', text: '庇の下で、古い蛍光灯がときどきまたたく。縦看板の文字は、先代の館長が書いたもの。',
     pos: [0.35, 1.75, 14.6], tgt: [-0.6, 2.05, 4.0], fov: 44, ap: 1.7, focus: 9.5, fog: 0.024, fogCol: 0x1c2b4a, exp: 1.12, mode: 'look', bloom: 0.9, scatter: 0.008 },
   { no: '四', name: '閲覧室', text: 'がらんとした閲覧室。机はわずかで、ストーブのまわりだけが暖かい。',
-    pos: [1.35, 1.8, -3.3], tgt: [4.9, 0.95, 1.2], fov: 58, ap: 3, fog: 0.012, fogCol: 0x2a2218, exp: 1.15, mode: 'look', bloom: 0.75, scatter: 0.0035 },
+    pos: [1.35, 1.8, -3.3], tgt: [4.9, 0.95, 1.2], fov: 58, ap: 3, fog: 0.012, fogCol: 0x2a2218, exp: 1.28, mode: 'look', bloom: 0.75, scatter: 0.0035 },
   { no: '五', name: 'ストーブ', text: 'だるまストーブの上で、やかんが湯気を上げている。猫はここから動かない。',
     pos: [1.65, 1.35, -1.1], tgt: [4.25, 0.78, -0.1], fov: 46, ap: 3.4, fog: 0.01, fogCol: 0x2a2218, exp: 1.12, mode: 'look', bloom: 0.8, scatter: 0.0025 },
   { no: '六', name: '土間・上がり框', text: '五歩の土間で靴を脱いで上がる。また五歩で、司書のいる丸いカウンター。',
-    pos: [0.55, 1.5, 3.68], tgt: [-0.42, 1.28, 0.4], fov: 60, ap: 2.6, focus: 4.2, fog: 0.012, fogCol: 0x2a2218, exp: 1.3, mode: 'look', bloom: 0.75, scatter: 0.003 },
+    pos: [0.3, 1.52, 3.68], tgt: [-0.3, 1.12, 0.4], fov: 62, ap: 2.6, focus: 4.2, fog: 0.012, fogCol: 0x2a2218, exp: 1.42, mode: 'look', bloom: 0.75, scatter: 0.003 },
   { no: '七', name: '書庫', text: 'コンクリートの書庫は、足もとからひんやりする。郷土の古い記録が、裸電球の下で眠っている。',
     pos: [6.4, 1.55, 7.0], tgt: [6.1, 1.2, 3.0], fov: 62, ap: 2.6, focus: 2.6, fog: 0.03, fogCol: 0x1e1812, exp: 1.12, mode: 'look', bloom: 0.8, scatter: 0.0035 },
 ];
@@ -4250,6 +4530,7 @@ function frame() {
     shoveler.legs[0].hip.rotation.x = -0.25; shoveler.legs[0].knee.rotation.x = 0.35;
     shoveler.legs[1].hip.rotation.x = 0.15;
   }
+  bendArms();
   catBody.scale.y = 1 + Math.sin(T * 1.6) * 0.04;
   updateHouseWindows(T);
   const SOUND_WALKERS = SOUND_WALKERS_LIST;
