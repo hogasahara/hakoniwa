@@ -155,6 +155,7 @@ import * as THREE from 'three';
    ============================================================ */
 
 const Q = new URLSearchParams(location.search);
+const BLUR = Number(Q.get('blur') ?? 0.42);   // ピントの外れた所のぼけの強さ（視点ごとの ap に掛ける）
 const FIXED_AP = Q.has('ap') ? parseFloat(Q.get('ap')) : null;   // 細部を確かめるとき、ぼけの強さを決める
 const FIXED_T = Q.has('t') ? parseFloat(Q.get('t')) : null;
 const START_VIEW = Math.min(7, Math.max(0, (parseInt(Q.get('view') || '1', 10) || 1) - 1));
@@ -3728,6 +3729,7 @@ M.snowClip = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughnes
 M.vinylClip = M.vinyl.clone(); M.vinylClip.clippingPlanes = EDGE_CLIP; patch(M.vinylClip, { key: 'vclip' });
 
 const PEOPLE = [];
+const ADULT = 0.88;   // 大人の大きさ：1 のとき帽子まで 1.8 m ほどになるので、1.6 m たらずに。頭は小さくしすぎない（模型の人形らしく）
 function makePerson(o) {
   const mat = o.clip ? M.plainClip : M.plain;
   const root = new THREE.Group(), body = new THREE.Group();
@@ -3819,7 +3821,9 @@ function makePerson(o) {
   }
   root.traverse((m) => { if (m.isMesh) { m.castShadow = true; m.receiveShadow = true; } });
   scene.add(root);
-  const p = { root, body, neck, arms, elbows, legs, o, umbrella: !!o.umbrella };
+  const size = o.scale ?? ADULT; root.scale.setScalar(size); head.scale.setScalar(o.scale ? 1.16 : 1.07);
+  if (sit) for (const l of legs) l.knee.scale.y = 1 / size;   // 椅子の高さは変わらないので、足の裏が床に届くように
+  const p = { root, body, neck, arms, elbows, legs, o, size, umbrella: !!o.umbrella };
   PEOPLE.push(p);
   return p;
 }
@@ -3890,8 +3894,9 @@ class Walker {
     this.p.root.rotation.y = this.face;
     // 歩き出し・止まりぎわをなめらかに
     const ease = Math.min(1, Math.min(u - P0, P0 + T1 - u, u - P0 - T1 - P1, cyc - u) / 0.6);
-    poseWalk(this.p, d * 4.2, moving ? clamp(ease, 0, 1) : 0);
-    this.ph = d * 4.2; this.moving = moving;
+    const ph = d * 4.2 / this.p.size;   // 背が低いぶん、歩幅も短い
+    poseWalk(this.p, ph, moving ? clamp(ease, 0, 1) : 0);
+    this.ph = ph; this.moving = moving;
     this.zone = camZoneOf(_zp.copy(this.p.root.position).setY(this.p.root.position.y + 1));
     this.p.root.visible = !(o.vanish && !moving && end === 1) && !(o.vanishStart && !moving && end === 0);
     this.state = moving ? 'walk' : end ? 'in' : 'wait';
@@ -3916,56 +3921,66 @@ const WEAR = (k, o) => (SEED ? { ...o, coat: draw(k, [o.coat, 0x3f4f6a, 0x7a4a2a
     { speed: 0.6, pause0: 14, pause1: 9, face0: PI / 2, face1: PI / 2, offset: 3,
       idle: (pp, T) => { pp.arms[1].rotation.x = -0.6 + Math.sin(T * 1.3) * 0.15; pp.arms[0].rotation.x = -0.5; pp.neck.rotation.x = 0.2; } }));
 }
+// 館内の客は、開くたびに六人の中から二人だけ。外は、バスで来る人と、雪かきの人か道を歩く人のどちらか
+const GUESTS = Q.get('guests') ? Q.get('guests').split(',') : deal(33, ['old', 'page', 'child', 'shelf', 'news', 'desk'], 2), OUTSIDE = Q.get('outside') || draw(34, ['shovel', 'road']);
 // こども（カードの引き出しの前から、ストーブの北の本棚へ）
-{
+if (GUESTS.includes('child')) {
   const kc = draw(31, [0xc8502a, 0x2f6a8a, 0xd0a030, 0x8a3a5a, 0x3f7a4a]);
-  const p = makePerson({ coat: kc, pants: 0x2a3a5a, hair: 0x2a1a10, hat: draw(32, [0xe8d8b0, 0xa8332a, 0x3a5a7a]), pom: kc, scale: 0.66, long: false, boots: 0xa8332a });
-  p.root.scale.setScalar(0.66);
+  const p = makePerson({ coat: kc, pants: 0x2a3a5a, hair: 0x2a1a10, hat: draw(32, [0xe8d8b0, 0xa8332a, 0x3a5a7a]), pom: kc, scale: 0.6, long: false, boots: 0xa8332a });
   WALKERS.push(new Walker(p, [[1.62, 2.1], [1.55, 0.55], [1.65, -1.2], [3.8, -2.0]], { speed: 0.5, y: F, pause0: 8, pause1: 10, face0: -PI / 2, face1: PI / 2, offset: 11,
     idle: (pp, T) => { pp.arms[0].rotation.x = -0.9; pp.arms[1].rotation.x = -0.7 + Math.sin(T * 0.9) * 0.1; pp.neck.rotation.x = 0.3; } }));
 }
 // 東の壁の棚の前で本を探す人
-{
+if (GUESTS.includes('shelf')) {
   const p = makePerson(WEAR(780, { coat: 0x3a4a3a, pants: 0x2a2a2a, hair: 0x5a5a5a, glasses: true, scarf: 0xd8c8a0 }));
   WALKERS.push(new Walker(p, [[6.6, -3.95], [6.6, -3.25]], { speed: 0.3, y: F, pause0: 11, pause1: 9, face0: PI / 2, face1: PI / 2, offset: 4,
     idle: (pp, T) => { pp.arms[1].rotation.x = -1.4 + Math.sin(T * 0.7) * 0.1; pp.neck.rotation.x = -0.1; pp.neck.rotation.y = glance(61, T, 4, 0.3); } }));
 }
-// 座っている人：ストーブにあたる老人、窓の前で新聞を読む人、書庫の側の机に二人
-{
+// 座っている人：ストーブにあたる老人、窓の前で新聞を読む人、机で本を読む人と、頁をめくる人
+if (GUESTS.includes('old')) {
   const old = makePerson({ ...WEAR(700, { coat: 0x5a4a3a, scarf: 0x8a3a2a, hat: 0x3a3a3a }), pants: 0x3a3a3a, hair: 0xd8d4cc, sit: true });
-  old.root.position.set(STOVE.x - 0.22, F + 0.47 - 0.88, STOVE.z + 0.96); old.root.rotation.y = PI - 0.25; poseSit(old, -1.15);
+  old.root.position.set(STOVE.x - 0.22, F + 0.47 - 0.88 * ADULT, STOVE.z + 0.96); old.root.rotation.y = PI - 0.25; poseSit(old, -1.15);
   old.arms[0].rotation.z = 0.12; old.arms[1].rotation.z = -0.12;
   SEATED.push({ p: old, fn: (p, T) => { p.neck.rotation.x = 0.25 + Math.sin(T * 0.35) * 0.12; p.neck.rotation.y = glance(11, T, 7, 0.4); p.arms[0].rotation.x = -1.15 + Math.sin(T * 0.8) * 0.06; p.arms[1].rotation.x = -1.15 + Math.sin(T * 0.8 + 1) * 0.06; } });
-  const sit = (ci, o) => { const [x, z] = CHAIRS[ci]; const q = makePerson(WEAR(710 + ci * 10, o)); q.root.position.set(x, F + 0.47 - 0.88, z - 0.05); q.root.rotation.y = PI; return q; };
+}
+{
+  const sit = (ci, o) => { const [x, z] = CHAIRS[ci]; const q = makePerson(WEAR(710 + ci * 10, o)); q.root.position.set(x, F + 0.47 - 0.88 * ADULT, z - 0.05); q.root.rotation.y = PI; return q; };
+  if (GUESTS.includes('news')) {
   const r3 = sit(0, { coat: 0x5a3a4a, pants: 0x2a2a30, hair: 0x9a9a9a, scarf: 0x6a8aa0, glasses: true, sit: true }); poseSit(r3, -0.9);
   SEATED.push({ p: r3, fn: (p, T) => { p.neck.rotation.x = 0.45 + glance(37, T, 6, 0.15); p.neck.rotation.y = glance(41, T, 5, 0.35); } });
+  }
+  if (GUESTS.includes('desk')) {
   const r1 = sit(2, { coat: 0x2f4a6a, pants: 0x2a2a30, hair: 0x1a1410, glasses: true, sit: true }); poseSit(r1, -1.0);
   SEATED.push({ p: r1, fn: (p, T) => { const up = glance(23, T, 9, 1) > 0.75 ? 1 : 0; p.neck.rotation.x = 0.45 - up * 0.55; p.neck.rotation.y = up * 0.5; } });
-  if (dice(30) < 0.25 && SEED) { r1.root.visible = false; }   // 席を外している日もある。本は開いたまま
+  }
+  if (GUESTS.includes('page')) {
   const r2 = PAGE_P = sit(5, { coat: 0xb8a070, pants: 0x4a3a2a, hair: 0x4a2a1a, bun: true, sit: true }); poseSit(r2, -1.05);
   SEATED.push({ p: r2, fn: (p, T) => {
     const k = Math.max(0, Math.sin(T * 0.9)) ** 8; // ときどき頁をめくる
     p.arms[1].rotation.z = -0.1 - k * 0.6; p.arms[1].rotation.x = -1.05 - k * 0.2; p.neck.rotation.x = 0.5;
   } });
+  }
 }
 // 外：傘をさして道を歩く人／バス停から図書館へ来る人／雪かきをする人
-let roadWalker, shoveler;
+let roadWalker = null, shoveler = null;
 const ROAD_W = { p: null, ph: 0, moving: true, zone: 0 };
 {
-  roadWalker = ROAD_W.p = makePerson({ ...WEAR(790, { coat: 0x3a3f4a, pants: 0x2a2a2a, hat: 0x6a2a2a, scarf: 0xc8b890 }), umbrella: true, clip: true, bag: 0x5a4030 });
+  if (OUTSIDE === 'road') roadWalker = ROAD_W.p = makePerson({ ...WEAR(790, { coat: 0x3a3f4a, pants: 0x2a2a2a, hat: 0x6a2a2a, scarf: 0xc8b890 }), umbrella: true, clip: true, bag: 0x5a4030 });
   const v = makePerson({ ...WEAR(800, { coat: 0x8a6a4a, pants: 0x2a2a30, hat: 0xe0dccf, scarf: 0x2a4a6a }), umbrella: true });
   // バスが停留所に止まって 3 秒後に降りてきて、図書館に入り、しばらくして出てきて停留所へ戻る（周期はバスと同じ 84 秒）
   VISITOR = new Walker(v, [[12.6, 11.5], [11.5, 10.9], [2.0, 11.3], [0.35, 9.0], [0.05, 6.4], [0.02, 4.75]], { speed: 0.85, pause0: 20, pause1: 20, vanish: true, vanishStart: true, face0: PI / 2 });
   VISITOR.o.pause1 = 84 - 2 * VISITOR.len / VISITOR.o.speed - VISITOR.o.pause0;
   VISITOR.o.offset = VISITOR.o.pause0 + 29;
   WALKERS.push(VISITOR);
+  if (OUTSIDE === 'shovel') {
   shoveler = makePerson({ coat: 0x2a4a3a, pants: 0x2a2a30, hat: 0xc8a050, scarf: 0x8a2a2a, glove: 0x6a2a20 });
   shoveler.root.position.set(-5.6, groundH(-5.6, 6.2) - 0.04, 6.2); shoveler.root.rotation.y = -0.6;
   const sh = new Builder();
-  sh.tube('wood', 0x8a6a48, 0.02, new THREE.Vector3(0, 0.95, 0.38), new THREE.Vector3(0, 0.25, 0.95));
-  sh.box('metal', 0xd04a2a, 0.3, 0.02, 0.36, 0, 0.18, 1.12, 0, -0.3);
-  sh.snow(0.22, 0.24, 0.08, 0, 0.19, 1.12);
+  sh.tube('wood', 0x8a6a48, 0.02, new THREE.Vector3(0, 1.0, 0.36), new THREE.Vector3(0, 0.47, 0.95));
+  sh.box('metal', 0xd04a2a, 0.3, 0.02, 0.36, 0, 0.42, 1.12, 0, -0.3);
+  sh.snow(0.22, 0.24, 0.08, 0, 0.43, 1.12);
   for (const key in sh.lists) shoveler.body.add(new THREE.Mesh(sh.geometry(key), M[key]));
+  }
 }
 // 猫（ストーブのそばの座布団で丸くなって、息をしている）
 let catBody;
@@ -4070,7 +4085,7 @@ let busLight, busBeams = [], busHalos = [];
   // 窓の中の人影と背もたれ、窓の桟。左の側面（図書館の側）の前に折り戸
   for (const s of [-1, 1]) {
     const zz = s * (W / 2 + 0.009);
-    for (let k = 0; k < 6; k++) { const x = -2.45 + k * 0.95; bb.box('plain', 0x3a2a24, 0.34, 0.3, 0.004, x + 0.05, 1.63, zz); if (hash2(k + SEED, s + 3) < 0.42) { bb.sphere('plain', 0x1c1614, 0.1, 0.12, 0.004, x + 0.06, 1.93, zz + s * 0.001); bb.sphere('plain', hash2(k, 5) < 0.5 ? 0x2a2420 : 0x30241e, 0.19, 0.15, 0.004, x + 0.06, 1.68, zz + s * 0.0015); } }
+    for (let k = 0; k < 6; k++) { const x = -2.45 + k * 0.95; bb.box('plain', 0x3a2a24, 0.34, 0.3, 0.004, x + 0.05, 1.63, zz); if (hash2(k + SEED, s + 3) < 0.2) { bb.sphere('plain', 0x1c1614, 0.1, 0.12, 0.004, x + 0.06, 1.93, zz + s * 0.001); bb.sphere('plain', hash2(k, 5) < 0.5 ? 0x2a2420 : 0x30241e, 0.19, 0.15, 0.004, x + 0.06, 1.68, zz + s * 0.0015); } }
     bb.box('metal', 0xb8b4a8, L - 1.3, 0.02, 0.016, -0.4, 1.99, s * (W / 2 + 0.012)); for (const v of [1.46, 2.255]) bb.box('metal', 0xa8a498, L - 1.25, 0.03, 0.03, -0.4, v, s * (W / 2 + 0.008));
     bb.box('metal', 0x8a8880, L, 0.03, 0.025, 0, 2.28, s * (W / 2 + 0.01)); for (let x = -L / 2 + 0.5; x < L / 2; x += 1.1) bb.box('metal', 0xc0bcae, 0.012, 0.66, 0.008, x, 1.07, s * (W / 2 + 0.002));
     for (const x of [-2.3, 2.2]) { bb.geo('metal', 0x26282a, new THREE.TorusGeometry(0.5, 0.045, 8, 28, PI), x, 0.45, s * (W / 2 + 0.01)); bb.cyl('metal', 0x8a8e92, 0.2, 0.02, x, 0.45, s * 1.205, PI / 2); for (let q = 0; q < 6; q++) bb.cyl('metal', 0x4a4e52, 0.02, 0.03, x + Math.cos(q * 1.047) * 0.13, 0.45 + Math.sin(q * 1.047) * 0.13, s * 1.215, PI / 2); bb.snowC(x - 0.05, 0.86, s * 1.08, 0.5, 0.07, 0.16); }
@@ -4097,7 +4112,7 @@ let busLight, busBeams = [], busHalos = [];
   for (const s of [-1, 1]) { const m = new THREE.Mesh(new THREE.PlaneGeometry(2.3, 0.29), patch(new THREE.MeshStandardMaterial({ map: texSide, roughness: 0.6, clippingPlanes: EDGE_CLIP }), { key: 'busside' })); m.position.set(-0.3, 1.07, s * (W / 2 + 0.008)); m.rotation.y = s > 0 ? 0 : PI; bus.add(m); }
   // 運転手
   const drv = makePerson({ coat: 0x2a3a5a, pants: 0x2a2a30, hat: 0x2a3a5a, clip: true });
-  bus.add(drv.root); drv.root.position.set(2.7, 0.15, -0.55); drv.root.rotation.y = PI / 2; poseSit(drv, -1.2);
+  bus.add(drv.root); drv.root.position.set(2.7, 0.15 + 0.88 * (1 - ADULT), -0.55); drv.root.rotation.y = PI / 2; poseSit(drv, -1.2);
   busLight = new THREE.SpotLight(0xfff0d8, 0, 40, 0.42, 0.6, 1.5);
   busLight.position.set(L / 2 + 0.1, 0.8, 0); busLight.target.position.set(L / 2 + 10, -0.5, 0);
   bus.add(busLight, busLight.target);
@@ -4853,15 +4868,15 @@ const VIEWS = [
   { no: '三', name: '玄関', text: '庇の下で、古い蛍光灯がときどきまたたく。縦看板の文字は、先代の館長が書いたもの。',
     pos: [0.35, 1.75, 14.6], tgt: [-0.6, 2.05, 4.0], fov: 44, ap: 1.7, focus: 9.5, fog: 0.024, fogCol: 0x1c2b4a, exp: 1.12, mode: 'look', bloom: 0.9, scatter: 0.008 },
   { no: '四', name: '閲覧室', text: 'がらんとした閲覧室。古い蛍光灯がジーと鳴って、机を白く照らしている。暖かい色は、ストーブのまわりだけ。',
-    pos: [1.35, 1.8, -3.3], tgt: [4.9, 1.22, 1.2], fov: 60, ap: 2.6, fog: 0.01, fogCol: 0x232a28, exp: 1.12, mode: 'look', bloom: 0.65, scatter: 0.0035 },
+    pos: [1.35, 1.8, -3.3], tgt: [4.9, 1.22, 1.2], fov: 54, ap: 2.6, fog: 0.01, fogCol: 0x232a28, exp: 1.12, mode: 'look', bloom: 0.65, scatter: 0.0035 },
   { no: '五', name: 'ストーブ', text: 'だるまストーブの上で、やかんが湯気を上げている。' + (CAT_AT === 'cushion' ? '猫はここから動かない。' : '座布団はまだ温かいのに、猫がいない。'),
     pos: [1.65, 1.35, -1.1], tgt: [4.25, 0.78, -0.1], fov: 46, ap: 3.4, fog: 0.01, fogCol: 0x232a28, exp: 1.02, mode: 'look', bloom: 0.8, scatter: 0.0025 },
   { no: '六', name: '土間・上がり框', text: '五歩の土間で靴を脱いで上がる。また五歩で、司書のいる丸いカウンター。',
-    pos: [0.3, 1.52, 3.68], tgt: [-0.3, 1.12, 0.4], fov: 62, ap: 2.0, focus: 3.6, fog: 0.012, fogCol: 0x2a2218, exp: 1.42, mode: 'look', bloom: 0.75, scatter: 0.003 },
+    pos: [0.3, 1.52, 3.68], tgt: [-0.3, 1.12, 0.4], fov: 55, ap: 2.0, focus: 3.6, fog: 0.012, fogCol: 0x2a2218, exp: 1.42, mode: 'look', bloom: 0.75, scatter: 0.003 },
   { no: '七', name: '書庫', text: 'コンクリートの書庫は、足もとからひんやりする。郷土の古い記録が、裸電球の下で眠っている。',
-    pos: [6.4, 1.55, 7.0], tgt: [6.1, 1.2, 3.0], fov: 62, ap: 2.0, focus: 2.6, fog: 0.03, fogCol: 0x1e1812, exp: 1.06, mode: 'look', bloom: 0.6, scatter: 0.0028 },
+    pos: [6.4, 1.55, 7.0], tgt: [6.1, 1.2, 3.0], fov: 53, ap: 2.0, focus: 2.6, fog: 0.03, fogCol: 0x1e1812, exp: 1.06, mode: 'look', bloom: 0.6, scatter: 0.0028 },
   { no: '八', name: '宿直室', text: '廊下の奥の四畳半。こたつに足を入れると、もう誰も雪かきに戻らない。',
-    pos: [-2.74, 1.78, -0.04], tgt: [-4.15, 1.0, -1.45], fov: 62, ap: 2.0, focus: 1.9, fog: 0.012, fogCol: 0x2a2218, exp: 1.2, mode: 'look', bloom: 0.7, scatter: 0.003 },
+    pos: [-2.74, 1.78, -0.04], tgt: [-4.15, 1.0, -1.45], fov: 56, ap: 2.0, focus: 1.9, fog: 0.012, fogCol: 0x2a2218, exp: 1.2, mode: 'look', bloom: 0.7, scatter: 0.003 },
 ];
 const FOLLOW_VIEW = { ap: 6, focus: 6, fog: 0.028, scatter: 0.011, mode: 'follow' };
 const nav = document.getElementById('views');
@@ -5304,9 +5319,9 @@ const SOUND = (() => {
         }
       }
       // 雪かき（2 秒ごと）
-      if (crossed('shovel', T * 0.5 + 0.1)) play(BUF.scrape, ctxInfo.shovelPos, 0, 0.35, 2, camZone, 0, 0.9 + sr() * 0.2);
+      if (ctxInfo.shovelPos && crossed('shovel', T * 0.5 + 0.1)) play(BUF.scrape, ctxInfo.shovelPos, 0, 0.35, 2, camZone, 0, 0.9 + sr() * 0.2);
       // 頁をめくる
-      if (crossed('page', (T * 0.9 - Math.PI / 2) / (2 * Math.PI))) play(BUF.page, ctxInfo.pagePos, 1, 0.1, 1.2, camZone);
+      if (ctxInfo.pagePos && crossed('page', (T * 0.9 - Math.PI / 2) / (2 * Math.PI))) play(BUF.page, ctxInfo.pagePos, 1, 0.1, 1.2, camZone);
       // 屋根の雪が落ちる（67 秒に 1 回、場所は時刻から）
       if (crossed('thud', T / 67)) {
         const n = Math.floor(T / 67), x = -7.5 + hash2(n, 3) * 12;
@@ -5389,7 +5404,7 @@ function camZoneOf(p) {
   return 0;
 }
 
-const SOUND_WALKERS_LIST = [...WALKERS, ROAD_W];
+const SOUND_WALKERS_LIST = [...WALKERS, ...(ROAD_W.p ? [ROAD_W] : [])];
 const state = { frames: 0, ready: false };
 window.__lib = state;
 // 確かめ用（library/tools/shot.cjs）：読み込み直さずに視点を替える。cam は [x, y, z, 見る先 x, y, z, 画角]
@@ -5516,8 +5531,8 @@ function frame() {
   snowU.tFocus.value = post.rFocus[post.fi].texture;
   // ボケの大きさは画面の高さ（描画の画素）に比例させる。視点の値は 720 画素の高さで合わせてある
   const hs = post.h / 720;
-  post.cocU.uAperture.value = ((FIXED_AP ?? v.ap * apk) + trans * 30) * hs;
-  post.cocU.uMaxCoc.value = Math.min(22, (11 + trans * 11) * hs);
+  post.cocU.uAperture.value = ((FIXED_AP ?? v.ap * apk * BLUR) + trans * 30) * hs;
+  post.cocU.uMaxCoc.value = Math.min(22, (4.5 + trans * 17) * hs);
   post.mFinal.uniforms.uExposure.value = (follow ? VIEWS[1].exp : v.exp) * (1 - 0.3 * trans);
   const camZone = camZoneOf(camera.position);
   CAM_ZONE.value = camZone;
@@ -5525,7 +5540,7 @@ function frame() {
   snowU.uPx.value = db / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
   snowU.uCam.value.copy(camera.position);
   snowU.uFocus.value = focusDist;
-  snowU.uAperture.value = (v.ap + trans * 30) * 2 * hs;
+  snowU.uAperture.value = (v.ap * 0.65 + trans * 30) * 2 * hs;
   snowU.uFogD.value = scene.fog.density;
   snowNear.visible = camZone === 0;
   if (camZone === 0) { M.glass.emissive.setRGB(0.95, 0.46, 0.13); M.glassT.emissive.setRGB(0.5, 0.6, 0.54); }
@@ -5565,14 +5580,14 @@ function frame() {
   // --- 人 ---
   for (const w of WALKERS) w.update(T, DT);
   for (const s of SEATED) s.fn(s.p, T);
-  {
+  if (roadWalker) {
     const L = BASE.x1 - BASE.x0 + 8, x = BASE.x0 - 4 + ((T * 1.05 + 30) % L);
     roadWalker.root.position.set(x, groundH(x, 16.3) - 0.03, 16.3);
     roadWalker.root.rotation.y = PI / 2;
-    poseWalk(roadWalker, x * 4.2, 1);
-    ROAD_W.ph = x * 4.2;
+    ROAD_W.ph = x * 4.2 / roadWalker.size;
+    poseWalk(roadWalker, ROAD_W.ph, 1);
   }
-  {
+  if (shoveler) {
     const c = (T * 0.5) % 1, k = Math.sin(c * TAU);
     shoveler.body.rotation.x = 0.16 + 0.16 * Math.max(0, k);
     shoveler.arms[0].rotation.x = shoveler.arms[1].rotation.x = -0.7 - 0.35 * Math.max(0, -k);
@@ -5592,7 +5607,7 @@ function frame() {
   busLight.intensity = bs.on ? 60 : 0;
   for (const bm of busBeams) bm.material.uniforms.uOn.value = bs.on ? 1 : 0;
   const hx = bs.x + 3.65, inBase = (x) => (x > BASE.x0 && x < BASE.x1 ? 1 : 0);
-  if (SOUND.isOn()) SOUND.update(T, camZone, { bus: bs, walkers: SOUND_WALKERS, shovelPos: shoveler.root.position, pagePos: PAGE_P.root.position, duck: trans });
+  if (SOUND.isOn()) SOUND.update(T, camZone, { bus: bs, walkers: SOUND_WALKERS, shovelPos: shoveler?.root.position, pagePos: PAGE_P?.root.position, duck: trans });
   for (const e of busScat) {
     e.p.set(hx + 0.4, 0.77, 13.4 + e.bus * 0.82);
     const on = bs.on && inBase(hx) ? 1 : 0;
@@ -5620,7 +5635,7 @@ function frame() {
   const baking = !state.baked;
   // 月の影は動く人とバスのために毎コマ描くが、館内を見ているあいだは前のままでよい（最初の 2 コマは必ず描く）
   moon.shadow.autoUpdate = baking || state.frames < 2 || (camZone === 0 && (FIXED_T !== null || state.frames % 2 === 0));   // 外でも 2 コマに 1 度
-  const movers = baking ? [...WALKERS.map((w) => w.p.root), roadWalker.root, shoveler.root, bus] : [];
+  const movers = baking ? [...WALKERS.map((w) => w.p.root), ...[roadWalker, shoveler].filter(Boolean).map((p) => p.root), bus] : [];
   for (const m of movers) m.traverse((o) => { if (o.isMesh && o.castShadow) { o.castShadow = false; o.userData.cs = true; } });
   // 影を焼く最初のコマだけは、小さな部品もすべて描く
   for (const m of FINE[1]) m.visible = baking || camZone !== 0;
