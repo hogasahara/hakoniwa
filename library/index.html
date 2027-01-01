@@ -67,7 +67,7 @@
   nav#views button, #tour, #sound, #follow, #full {
     font: inherit; font-size: 13px; letter-spacing: 0.1em; color: var(--snow);
     background: var(--veil); border: 1px solid var(--line); border-radius: 2px;
-    padding: 7px 11px 6px; cursor: pointer; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    padding: 7px 11px 6px; cursor: pointer;
     transition: border-color 0.2s, background 0.2s, color 0.2s;
   }
   nav#views button span { font-family: var(--display); color: var(--frost); margin-right: 0.45em; }
@@ -136,7 +136,7 @@
   <div class="controls">
     <nav id="views" aria-label="視点の切り替え"></nav>
     <div class="row2">
-      <span class="hint">ドラッグで見回す　ホイールで寄る　1〜7 で切り替え　M 音　H 文字を隠す</span>
+      <span class="hint">ドラッグで見回す　ホイールで寄る　1〜8 で切り替え　M 音　H 文字を隠す</span>
       <button id="follow" type="button" aria-pressed="false">ついて歩く</button>
       <button id="sound" type="button" aria-pressed="false" aria-label="音を出す">音</button>
       <button id="tour" type="button" aria-pressed="false">巡回</button>
@@ -298,16 +298,23 @@ const ZONE_GLSL = /* glsl */ `
   float lzMask(float lz) { return (lz < -0.5 || abs(lz - zId) < 0.5) ? 1.0 : 0.0; }
 `;
 const LIGHTS_CHUNK = THREE.ShaderChunk.lights_fragment_begin
+  // 別の部屋の灯り、届かない灯り、面の裏側にある灯りは、影の読み取りも反射の計算も飛ばす（足しても 0 なので絵は変わらない）
+  .replace('pointLight = pointLights[ i ];', 'if ( lzMask( uLZ[ i ] ) > 0.5 ) { pointLight = pointLights[ i ];')
   .replace('getPointLightInfo( pointLight, geometryPosition, directLight );',
-    'getPointLightInfo( pointLight, geometryPosition, directLight ); directLight.color *= lzMask( uLZ[ i ] ); directLight.visible = directLight.visible && lzMask( uLZ[ i ] ) > 0.5;')
-  // 届かない灯りと、別の部屋の灯りは、反射の計算と影の読み取りを飛ばす
-  .replace(/(getPointShadow[\s\S]*?)RE_Direct\(/, '$1if ( directLight.visible ) RE_Direct(')
+    'getPointLightInfo( pointLight, geometryPosition, directLight ); directLight.visible = directLight.visible && dot( geometryNormal, directLight.direction ) > 0.0;')
+  .replace(/(getPointShadow[\s\S]*?)(RE_Direct\([^;]*;)/, '$1if ( directLight.visible ) { $2 } }')
+  // 影の座標は頂点から渡さず、画素で求める（影のある灯りが 10 個あり、頂点から渡す値が多すぎる）
+  .replace('vPointShadowCoord[ i ]', '( pointShadowMatrix[ i ] * vec4( vWPos + vWNrm * pointLightShadow.shadowNormalBias, 1.0 ) )')
   .replace('getSpotLightInfo( spotLight, geometryPosition, directLight );',
-    'getSpotLightInfo( spotLight, geometryPosition, directLight ); directLight.color *= ( zId < 0.5 ? 1.0 : 0.0 );')
+    'getSpotLightInfo( spotLight, geometryPosition, directLight ); directLight.visible = directLight.visible && zId < 0.5; directLight.color *= ( zId < 0.5 ? 1.0 : 0.0 );')
   .replace('getDirectionalLightInfo( directionalLight, directLight );',
-    'getDirectionalLightInfo( directionalLight, directLight ); directLight.color *= ( zId < 0.5 ? 1.0 : 0.0 );')
+    'getDirectionalLightInfo( directionalLight, directLight ); directLight.visible = zId < 0.5 && dot( geometryNormal, directLight.direction ) > 0.0; directLight.color *= ( directLight.visible ? 1.0 : 0.0 );')
   .replace('irradiance += getHemisphereLightIrradiance( hemisphereLights[ i ], geometryNormal );',
     'irradiance += getHemisphereLightIrradiance( hemisphereLights[ i ], geometryNormal ) * ( zId < 0.5 ? 1.0 : uIndoorSky );\n if ( abs( zId - 1.0 ) < 0.5 ) irradiance += uRoomFill * smoothstep( 0.9, 2.6, vWPos.x ) * ( 0.85 + 0.15 * normalize( vWNrm ).y );');
+const cut = (src, ...subs) => subs.reduce((t, [a, b]) => { if (!t.includes(a)) throw new Error('three の中身が変わった: ' + a); return t.replace(a, b); }, src);
+const SHADOW_VPARS = cut(THREE.ShaderChunk.shadowmap_pars_vertex, ['varying vec4 vPointShadowCoord[ NUM_POINT_LIGHT_SHADOWS ];', '']);
+const SHADOW_VERT = cut(THREE.ShaderChunk.shadowmap_vertex, ['vPointShadowCoord[ i ] = pointShadowMatrix[ i ] * shadowWorldPosition;', '']);
+const SHADOW_FPARS = cut(THREE.ShaderChunk.shadowmap_pars_fragment, ['varying vec4 vPointShadowCoord[ NUM_POINT_LIGHT_SHADOWS ];', 'uniform mat4 pointShadowMatrix[ NUM_POINT_LIGHT_SHADOWS ];']);
 
 // 標準の材質に「部屋分け」「世界座標の模様（三方向から貼る）」「雪のきらめき」を差し込む
 function patch(mat, opt = {}) {
@@ -319,6 +326,7 @@ function patch(mat, opt = {}) {
       sh.uniforms.uTriAmt = { value: opt.triAmt ?? 1 };
     }
     sh.vertexShader = sh.vertexShader
+      .replace('#include <shadowmap_pars_vertex>', SHADOW_VPARS).replace('#include <shadowmap_vertex>', SHADOW_VERT)
       .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNrm;')
       .replace('#include <project_vertex>', `#include <project_vertex>
         vec4 zwp = vec4( transformed, 1.0 );
@@ -340,7 +348,7 @@ function patch(mat, opt = {}) {
           return a * w.x + b * w.y + c * w.z;
         }` : ''))
       .replace('void main() {', 'void main() {\n zId = zoneOf( vWPos );')
-      .replace('#include <lights_fragment_begin>', LIGHTS_CHUNK);
+      .replace('#include <shadowmap_pars_fragment>', SHADOW_FPARS).replace('#include <lights_fragment_begin>', LIGHTS_CHUNK);
     if (opt.tri) {
       fs = fs.replace('#include <color_fragment>', `#include <color_fragment>
         diffuseColor.rgb *= mix( 1.0, triTex( vWPos, normalize( vWNrm ) ) * 1.25, uTriAmt );`);
@@ -489,7 +497,8 @@ function patch(mat, opt = {}) {
     }
     sh.fragmentShader = fs;
   };
-  mat.customProgramCacheKey = () => 'z' + (opt.book ? 'book' : '') + (opt.wood || '') + (opt.tri ? 't' : '') + (opt.sparkle ? 's' : '') + (opt.ice ? 'i' : '') + (opt.weather ? 'w' : '') + (opt.key || '');
+  mat.customProgramCacheKey = () => 'z' + (opt.book ? 'book' : '') + (opt.wood || '') + (opt.tri ? 't' : '') + (opt.sparkle ? 's' : '') + (opt.ice ? 'i' : '') + (opt.weather ? 'w' : '') + (opt.marks ? 'm' : '');   // 中身が同じなら同じ鍵に（鍵がちがうと、同じプログラムを作り直す）
+  mat.forceSinglePass = true;   // 透ける両面の板を、裏と表の 2 回に分けて描かない（分けると毎コマ、材質を準備し直す）
   return mat;
 }
 
@@ -793,6 +802,13 @@ function fineOf(it) {
   if (inside(MAIN) || inside(STACK) || inside(WING)) return d < 0.3 ? 1 : 0;
   return d < 0.14 ? 2 : 0;
 }
+// 場所の番号：館内は部屋ごと、外は 14 m の升目
+function cellOf(it) {
+  _fb.copy(it.geo.boundingBox).applyMatrix4(it.m);
+  const x = (_fb.min.x + _fb.max.x) / 2, z = (_fb.min.z + _fb.max.z) / 2;
+  for (const [n, b] of [['m', MAIN], ['s', STACK], ['w', WING]]) if (x > b.x0 && x < b.x1 && z > b.z0 && z < b.z1) return n;
+  return Math.floor((x + 7) / 14) + ',' + Math.floor((z + 7) / 14);
+}
 class Builder {
   constructor() { this.lists = {}; this.stack = [new THREE.Matrix4()]; this.grime = 0; this.grain = null; }
   // 木目の向きを世界座標で決めておく（決めなければ、いちばん長い辺の向き）
@@ -846,8 +862,10 @@ class Builder {
       this.lists[key].forEach((it, i) => { it.seq = i; });
       if (!opt.split) { parts.push([key, this.lists[key], 0]); continue; }
       // 小さな部品を、館内（1）と屋外（2）で別の束にする
-      const q = [[], [], []]; for (const it of this.lists[key]) q[opt.split(it)].push(it);
-      q.forEach((l, k) => { if (l.length) parts.push([key, l, k]); });
+      // さらに場所ごとに分けて、視野に入らない束を描かずにすむようにする（透ける物は描く順が変わるので分けない）
+      const q = new Map(), whole = M[key].transparent;
+      for (const it of this.lists[key]) { const n = opt.split(it), k = n + '|' + (whole ? '' : cellOf(it)); if (!q.has(k)) q.set(k, { n, l: [] }); q.get(k).l.push(it); }
+      for (const { n, l } of q.values()) parts.push([key, l, n]);
     }
     for (const [key, list, fine] of parts) {
       const geo = mergeList(list, key);
@@ -4683,13 +4701,13 @@ class Post {
         col += (n - 0.5) * 0.012 * (1.0 - 0.6 * dot(col, vec3(0.2126, 0.7152, 0.0722)));
         gl_FragColor = vec4(col, 1.0);
       }`, { tColor: { value: null }, tBloom: { value: null }, uBloom: { value: 0.9 }, uExposure: { value: 1 }, uTime: ZU.uTime, uVig: { value: 0.55 }, uRes: { value: new THREE.Vector2() }, uAgX: { value: Q.get('tone') === 'aces' ? 0 : 1 }, uSat: { value: 1.28 }, toneMappingExposure: { value: 1 } });
-    this.rts = [];
+    this.rts = []; this.msaa = Number(Q.get('msaa') ?? 4);
   }
   resize(w, h) {
     for (const r of this.rts) r.dispose();
     this.rts = [];
     const rt = (W, H, o = {}) => { const r = new THREE.WebGLRenderTarget(Math.max(1, W | 0), Math.max(1, H | 0), { type: THREE.HalfFloatType, depthBuffer: false, ...o }); this.rts.push(r); return r; };
-    const msaa = Q.get('msaa') === '0' ? 0 : 4;
+    const msaa = this.msaa;
     this.rScene = rt(w, h, { depthBuffer: true, samples: msaa, depthTexture: new THREE.DepthTexture(w, h, THREE.FloatType) });
     this.rLit = rt(w, h); this.rHist = this.taa ? [rt(w, h), rt(w, h)] : null; this.hn = 0;
     this.rInsc = rt(w / 2, h / 2); this.rAO = rt(w / 2, h / 2); this.rAO2 = rt(w / 2, h / 2);
@@ -4718,7 +4736,13 @@ class Post {
   render() {
     if (this.focusSnap) this.hn = 0;
     renderer.setRenderTarget(this.rScene);
+    if (PRE.on && state.baked) {   // 先に深さだけを描いておき、隠れる面の灯りの計算を省く（ほんの少し奥へずらして、同じ面どうしが競らないように）
+      const auto = renderer.shadowMap.autoUpdate; renderer.shadowMap.autoUpdate = false;
+      scene.overrideMaterial = PRE.mat; camera.layers.set(1); renderer.render(scene, camera); camera.layers.set(0); scene.overrideMaterial = null;
+      renderer.shadowMap.autoUpdate = auto; renderer.autoClear = false;
+    }
     renderer.render(scene, camera);
+    renderer.autoClear = true;
     const depth = this.rScene.depthTexture;
     // ピント
     const fu = this.mFocus.uniforms;
@@ -4781,6 +4805,16 @@ class Post {
   }
 }
 const post = new Post();
+// 先に深さだけを描く物：動かない不透明な大きい物。スマホの GPU は隠れる面を自分で省くので使わない
+const PRE = { on: QUALITY && Q.get('pre') !== '0' && !matchMedia('(pointer: coarse)').matches, mat: new THREE.MeshBasicMaterial({ colorWrite: false, fog: false, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 2 }) };
+{
+  const fine = new Set([...FINE[1], ...FINE[2]]);
+  scene.traverse((o) => {
+    if (o.isLight) o.layers.enable(1);   // 灯りの数が変わると材質を準備し直してしまうので、灯りはどちらにも入れる
+    const m = o.material;
+    if (o.isMesh && !fine.has(o) && (m.isMeshStandardMaterial || m.isMeshBasicMaterial) && !m.transparent && !m.alphaTest && m.depthWrite && m.side === THREE.FrontSide && !m.polygonOffset) o.layers.enable(1);
+  });
+}
 const SCATTER = LIGHTS.map((l) => ({ light: l, p: l.position, zone: l.userData.zone, down: l.userData.down, k: l.userData.scat, R: Math.min(l.distance * 0.3, 3.5) }));
 {
   // 外から見たときだけ：明かりのついた窓のすぐ外に、霧を照らす仮の灯り
@@ -5337,6 +5371,12 @@ function resize() {
   post.resize(db.x, db.y);
 }
 addEventListener('resize', resize);
+const SCALER = { scale: 1, ms: [], t0: performance.now(), calm: 0, wait: 6, tried: false, even: 0 };
+if (FIXED_T === null) {   // 前に落ち着いた倍率から。はじめてなら、大きな画面では少し下げて始める（余裕があれば上がる）
+  let s = Math.min(1, Math.sqrt(2.6e6 / (innerWidth * innerHeight * DPR * DPR)));
+  try { const k = Number(localStorage.getItem('yukigomori-scale')); if (k >= 0.55 && k <= 1) s = k; } catch (e) { /* 読めなければそのまま */ }
+  SCALER.scale = s; renderer.setPixelRatio(DPR * s);
+}
 resize();
 applyView(START_VIEW);
 if (Q.get('follow') === '1') setFollow(true);
@@ -5358,24 +5398,43 @@ state.show = (i, cam) => { applyView(i); if (cam) { camState.pos.set(cam[0], cam
 state.stopAt = window.__stopAt || 0;
 state.sound = SOUND;
 let DT = 1 / 60, lastFrame = performance.now();
-// 重い端末では描画の倍率を下げ、軽ければ戻す（1.5 秒ごとに判定）。60 Hz の画面では 1 コマが 16.7 ms より短くならないので、
-// 余裕のある状態がしばらく続いたら一段上げてみて、重くなったら下げ、次に試すまでの間を倍にする（行ったり来たりさせない）
-const SCALER = { scale: 1, acc: 0, n: 0, t0: performance.now(), calm: 0, wait: 4, tried: false };
+// 重い端末では描画の倍率を下げ、軽ければ戻す。1 秒ごとにコマの間隔の中央値で判定し、重ければ必要な所まで一度に下げる。
+// 60 Hz の画面では 1 コマが 16.7 ms より短くならないので、余裕のある状態がしばらく続いたら一段上げてみて、重くなったら下げ、次に試すまでの間を倍にする。
+// 落ち着いた倍率は覚えておき、次に開いたときはそこから始める。下げきっても重ければ、縁のならし（MSAA）も切る
+function setScale(s) {
+  SCALER.scale = s; SCALER.even = 0; renderer.setPixelRatio(DPR * s); resize();
+}
 function autoScale(ms) {
-  if (FIXED_T !== null || ms > 250) return;
-  SCALER.acc += ms; SCALER.n++;
+  if (FIXED_T !== null || ms > 2000) return;
+  SCALER.ms.push(ms);
   const now = performance.now();
-  if (now - SCALER.t0 < 1500) return;
-  const avg = SCALER.acc / SCALER.n; SCALER.acc = 0; SCALER.n = 0; SCALER.t0 = now;
-  let s = SCALER.scale;
-  if (avg > 21) { s = Math.max(0.55, s - 0.1); SCALER.calm = 0; if (SCALER.tried) { SCALER.wait = Math.min(64, SCALER.wait * 2); SCALER.tried = false; } }
-  else if (avg < 18 && s < 1) { if (++SCALER.calm >= SCALER.wait) { s = Math.min(1, s + 0.1); SCALER.calm = 0; SCALER.tried = true; } }
-  if (Math.abs(s - SCALER.scale) > 1e-3) { SCALER.scale = s; renderer.setPixelRatio(DPR * s); resize(); }
+  if (now - SCALER.t0 < 1000 || SCALER.ms.length < 3) return;
+  const mid = SCALER.ms.sort((a, b) => a - b)[SCALER.ms.length >> 1]; SCALER.ms = []; SCALER.t0 = now;
+  const s = SCALER.scale;
+  // 5 秒続けて滑らかなら、その倍率を覚える（一時的に重いときの低い倍率は覚えない）
+  if (mid <= 21 && ++SCALER.even === 5) try { localStorage.setItem('yukigomori-scale', s.toFixed(2)); } catch (e) { /* 覚えられなくてもよい */ }
+  if (mid > 21) {
+    SCALER.even = 0;
+    SCALER.calm = 0; if (SCALER.tried) { SCALER.wait = Math.min(96, SCALER.wait * 2); SCALER.tried = false; }
+    if (s > 0.55) setScale(Math.max(0.55, s * clamp(Math.sqrt(17 / mid), 0.6, 0.92)));
+    else if (mid > 30 && post.msaa) { post.msaa = 0; resize(); }
+  } else if (mid < 18 && s < 1 && ++SCALER.calm >= SCALER.wait) { SCALER.calm = 0; SCALER.tried = true; setScale(Math.min(1, s + 0.1)); }
+}
+// 実機の重さを読むための表示（?stats=1）
+const STATS = Q.get('stats') === '1' ? { el: document.body.appendChild(document.createElement('pre')), ms: [], t0: performance.now(), worst: 0, open: 0 } : null;
+if (STATS) STATS.el.style.cssText = 'position:fixed;left:50%;top:0;transform:translateX(-50%);z-index:20;margin:0;padding:6px 10px;font:12px/1.5 monospace;color:#fff;background:rgba(0,0,0,.72);pointer-events:none;white-space:pre-wrap;max-width:92vw';
+function showStats(ms) {
+  STATS.ms.push(ms); const now = performance.now(); if (now - STATS.t0 < 1000) return;
+  const a = STATS.ms.sort((x, y) => x - y), mid = a[a.length >> 1]; STATS.worst = a[a.length - 1]; STATS.ms = []; STATS.t0 = now;
+  const gl = renderer.getContext(), e = gl.getExtension('WEBGL_debug_renderer_info');
+  STATS.el.textContent = `${(1000 / mid).toFixed(0)} コマ/秒（${mid.toFixed(1)} ms、この 1 秒でいちばん長いコマ ${STATS.worst.toFixed(0)} ms）\n倍率 ${SCALER.scale.toFixed(2)}  ${post.w}×${post.h}  縁のならし ${post.msaa}  開くまで ${(STATS.open / 1000).toFixed(1)} 秒\n${e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)}`;
 }
 function frame() {
   if (state.stopAt && state.frames >= state.stopAt) { requestAnimationFrame(frame); return; }
   const nowMs = performance.now();
-  if (state.frames > 30) autoScale(nowMs - lastFrame);
+  if (FIXED_T === null && nowMs - lastFrame < 12.4) { requestAnimationFrame(frame); return; }   // 120 Hz や 144 Hz の画面でも、描くのは毎秒 60〜72 コマまで
+  if (state.frames > 20) autoScale(nowMs - lastFrame);
+  if (STATS) showStats(nowMs - lastFrame);
   DT = Math.min(0.1, (nowMs - lastFrame) / 1000); lastFrame = nowMs;
   const T = FIXED_T !== null ? FIXED_T : clock.getElapsedTime();
   // 手を離して 4 秒たったら、ゆっくり元の構図へ戻る
@@ -5560,7 +5619,7 @@ function frame() {
   uploadScatter(camZone, v.mode === 'orbit' ? camState.tgt : look);
   const baking = !state.baked;
   // 月の影は動く人とバスのために毎コマ描くが、館内を見ているあいだは前のままでよい（最初の 2 コマは必ず描く）
-  moon.shadow.autoUpdate = camZone === 0 || state.frames < 2 || baking;
+  moon.shadow.autoUpdate = baking || state.frames < 2 || (camZone === 0 && (FIXED_T !== null || state.frames % 2 === 0));   // 外でも 2 コマに 1 度
   const movers = baking ? [...WALKERS.map((w) => w.p.root), roadWalker.root, shoveler.root, bus] : [];
   for (const m of movers) m.traverse((o) => { if (o.isMesh && o.castShadow) { o.castShadow = false; o.userData.cs = true; } });
   // 影を焼く最初のコマだけは、小さな部品もすべて描く
@@ -5574,10 +5633,23 @@ function frame() {
     document.getElementById('loading').style.opacity = 0;
     fade.style.opacity = 0;
     state.ready = true;
+    if (STATS) STATS.open = performance.now();
   }
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+// 描画のプログラムは、最初のコマを待たずにまとめて作る（端末が同時に作れる。1 つずつ作ると、開くときも視点を切り替えたときも止まる）
+async function warm() {
+  const jobs = [];
+  const ready = (sc, cam, to) => renderer.extensions.has('KHR_parallel_shader_compile') ? renderer.compileAsync(sc, cam, to) : renderer.compile(sc, cam, to);
+  renderer.setRenderTarget(post.rScene); jobs.push(ready(scene, camera));
+  if (PRE.on) { const was = scene.overrideMaterial, s = new THREE.Scene(); s.add(new THREE.Mesh(post.quad.geometry, PRE.mat)); jobs.push(ready(s, camera, scene)); scene.overrideMaterial = was; }
+  renderer.setRenderTarget(post.rComp); jobs.push(ready(fxScene, camera));
+  const s = new THREE.Scene(); for (const m of Object.values(post)) if (m && m.isShaderMaterial && m !== post.mFinal) s.add(new THREE.Mesh(post.quad.geometry, m));
+  jobs.push(ready(s, post.cam));
+  renderer.setRenderTarget(null); const e = new THREE.Scene(); e.add(new THREE.Mesh(post.quad.geometry, post.mFinal)); jobs.push(ready(e, post.cam));
+  await Promise.all(jobs);
+}
+warm().catch((e) => console.warn(e)).finally(() => { lastFrame = performance.now(); requestAnimationFrame(frame); });
 </script>
 </body>
 </html>
