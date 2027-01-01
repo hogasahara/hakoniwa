@@ -450,7 +450,7 @@ function patch(mat, opt = {}) {
           float h = fract( sin( dot( cell, vec3( 12.9898, 78.233, 37.719 ) ) ) * 43758.5453 );
           vec3 vd = normalize( cameraPosition - vWPos );
           float tw = fract( sin( dot( cell + floor( vd * 9.0 ), vec3( 4.1, 7.7, 1.3 ) ) ) * 9631.17 );
-          float g = step( 0.985, h ) * smoothstep( 0.55, 1.0, tw ) * smoothstep( 0.2, 0.9, normalize( vWNrm ).y );
+          vec3 fw = fwidth( vWPos ) * 26.0; float g = step( 0.985, h ) * ( 1.0 - smoothstep( 0.45, 1.3, max( fw.x, max( fw.y, fw.z ) ) ) ) * smoothstep( 0.55, 1.0, tw ) * smoothstep( 0.2, 0.9, normalize( vWNrm ).y );
           float lum = dot( totalDiffuse, vec3( 0.3, 0.5, 0.2 ) );
           outgoingLight += vec3( 0.9, 0.95, 1.0 ) * g * ( 0.25 + 6.0 * lum );
         }
@@ -482,7 +482,7 @@ function canvasTex(w, h, draw, opt = {}) {
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = opt.linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
   t.wrapS = t.wrapT = opt.clamp ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
-  t.anisotropy = 4;
+  t.anisotropy = 8;
   return t;
 }
 // 板張り（下見板・床板・棚板）。灰色の濃淡だけで、色は頂点色が持つ
@@ -621,7 +621,7 @@ const texGrain = (() => {
     d[i] = d[i + 1] = d[i + 2] = clamp(v, 0, 1) * 255; d[i + 3] = 255;
   }
   const t = new THREE.DataTexture(d, N, N, THREE.RGBAFormat);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.anisotropy = 8; t.needsUpdate = true;
   return t;
 })();
 
@@ -810,13 +810,14 @@ class Builder {
   build(parent, opt = {}) {
     const out = {}, parts = [];
     for (const key in this.lists) {
+      this.lists[key].forEach((it, i) => { it.seq = i; });
       if (!opt.split) { parts.push([key, this.lists[key], 0]); continue; }
       // 小さな部品を、館内（1）と屋外（2）で別の束にする
       const q = [[], [], []]; for (const it of this.lists[key]) q[opt.split(it)].push(it);
       q.forEach((l, k) => { if (l.length) parts.push([key, l, k]); });
     }
     for (const [key, list, fine] of parts) {
-      const geo = mergeList(list);
+      const geo = mergeList(list, key);
       const mesh = new THREE.Mesh(geo, M[key]);
       if (fine) FINE[fine].push(mesh);
       mesh.castShadow = opt.cast ?? (key !== 'glow' && key !== 'glass' && key !== 'vinyl' && key !== 'stain');
@@ -828,9 +829,24 @@ class Builder {
     return out;
   }
   // 1 つの形にまとめて返す（人や動くものの部品用）
-  geometry(key = 'plain') { const g = mergeList(this.lists[key] || []); this.lists = {}; return g; }
+  geometry(key = 'plain') { const l = this.lists[key] || []; l.forEach((it, i) => { it.seq = i; }); const g = mergeList(l, key); this.lists = {}; return g; }
 }
-function mergeList(list) {
+// 同じ平面にぴったり重なった面は、奪い合ってちらつく。部品ごとに 1 mm に満たない差でふくらませ、前後を必ず決める
+// （材質の順、小さい物ほど前、あとから置いた物は少しずつ違う量）。厚みのない札は、表の向きへ浮かせる
+const LAYER = { plain: 0, siding: 1, floor: 2, wains: 2, wood: 3, metal: 4 };
+function apart(it, i, key) {
+  if (key === undefined || key === 'snow' || key === 'glow' || key === 'glass' || key === 'glassT' || key === 'ice') return it.m;
+  const g = it.geo; if (!g.boundingBox) g.computeBoundingBox();
+  const b = g.boundingBox, e = it.m.elements, L = [0, 1, 2].map((k) => Math.hypot(e[k * 4], e[k * 4 + 1], e[k * 4 + 2])), S = [(b.max.x - b.min.x) * L[0], (b.max.y - b.min.y) * L[1], (b.max.z - b.min.z) * L[2]];
+  const big = Math.max(...S), thin = Math.min(...S.filter((v) => v > 1e-6)), m = it.m.clone(), q = m.elements;
+  const flat = S.findIndex((v) => v <= 1e-6);
+  if (flat >= 0) { if (flat === 2) for (let k = 0; k < 3; k++) q[12 + k] += (e[8 + k] / (L[2] || 1)) * 0.0022; return m; }
+  const d = Math.min((LAYER[key] ?? 1) * 0.0004 + 0.00004 * (1 - Math.min(1, big / 2.5)) + 0.0003 * ((i * 0.618034) % 1), thin * 0.3);
+  const c = [(b.max.x + b.min.x) / 2, (b.max.y + b.min.y) / 2, (b.max.z + b.min.z) / 2];
+  for (let a = 0; a < 3; a++) { const f = (2 * d) / S[a]; for (let k = 0; k < 3; k++) { q[a * 4 + k] += e[a * 4 + k] * f; q[12 + k] -= e[a * 4 + k] * f * c[a]; } }
+  return m;
+}
+function mergeList(list, key) {
   let nv = 0, ni = 0;
   for (const it of list) { nv += it.geo.attributes.position.count; ni += it.geo.index ? it.geo.index.count : it.geo.attributes.position.count; }
   const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), uv = new Float32Array(nv * 2), col = new Float32Array(nv * 3), gr = new Float32Array(nv), ga = new Int8Array(nv * 4);
@@ -838,7 +854,7 @@ function mergeList(list) {
   let vo = 0, io = 0;
   const v = new THREE.Vector3(), nm = new THREE.Matrix3();
   for (const it of list) {
-    const g = it.geo, P = g.attributes.position, N = g.attributes.normal, U = g.attributes.uv, K = g.attributes.tint;
+    const mm = apart(it, it.seq ?? 0, key), g = it.geo, P = g.attributes.position, N = g.attributes.normal, U = g.attributes.uv, K = g.attributes.tint;
     nm.getNormalMatrix(it.m);
     // 木目の向き：形の箱のいちばん長い辺
     if (!g.boundingBox) g.computeBoundingBox();
@@ -850,7 +866,7 @@ function mergeList(list) {
     }
     const go = Math.floor(hash2(Math.round(e[12] * 97) + Math.round(e[13] * 31) * 7, Math.round(e[14] * 89)) * 127);
     for (let i = 0; i < P.count; i++) {
-      v.fromBufferAttribute(P, i).applyMatrix4(it.m);
+      v.fromBufferAttribute(P, i).applyMatrix4(mm);
       pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z;
       v.fromBufferAttribute(N, i).applyMatrix3(nm).normalize();
       if (!(v.lengthSq() > 0.5)) v.set(0, 1, 0);   // 尖った先などで向きの決まらない点（0 のままだと端末によって画素が壊れる）
@@ -2000,7 +2016,7 @@ function counterSlab(inf, y0, h, mat, color) {
   counterSlab(0.04, F + CT.h, 0.045, 'wood', 0x8a6040);          // 天板
   // 腰板は框組み：上下の横木と、丸い角にも沿わせた縦木。あいだの鏡板は一段落ちる
   B.withGrain(V3(0, 0, 1), () => { counterSlab(0.016, F + 0.1, 0.1, 'wood', 0x6a4429); counterSlab(0.016, F + 0.8, 0.09, 'wood', 0x6a4429); counterSlab(0.028, F + 0.89, 0.03, 'wood', 0x7a5034); });
-  const stile = (x, z, a, w = 0.07) => B.at(x, F + 0.5, z, Math.atan2(Math.cos(a), Math.sin(a)), () => B.box('wood', 0x6a4429, w, 0.6, 0.03, 0, 0, 0.001));
+  const stile = (x, z, a, w = 0.07) => B.at(x, F + 0.5, z, Math.atan2(Math.cos(a), Math.sin(a)), () => B.box('wood', 0x6a4429, w, 0.6, 0.03, 0, 0, 0.0045));
   const panel = (x, z, a, w) => B.at(x, F + 0.5, z, Math.atan2(Math.cos(a), Math.sin(a)), () => { B.box('wood', 0x845a3a, w, 0.5, 0.012, 0, 0, 0.002); B.box('wood', 0x8c6040, w - 0.05, 0.45, 0.012, 0, 0, 0.006); });
   const za = CT.z0 + CT.r, zb = CT.z1 - CT.r, xb = CT.x1 - CT.r, nz = 3, nx = 4;
   for (let k = 0; k <= nz; k++) stile(CT.x1, lerp(za, zb, k / nz), 0); for (let k = 0; k < nz; k++) panel(CT.x1, lerp(za, zb, (k + 0.5) / nz), 0, (zb - za) / nz - 0.12);
@@ -3931,6 +3947,13 @@ const ZONE_VS = /* glsl */ `
     return 0.0;
   }`;
 const NSL = 16;
+// 雪と埃は速く動く小さな点なので、時間方向のならし（TAA）に混ぜると消える。別の場面に分け、ならしたあとの画に描き足す
+const fxScene = new THREE.Scene();
+const FXU = { uNear: { value: camera.near }, tDepth: { value: null }, uRT: { value: new THREE.Vector2(1, 1) } };
+const FX_BLEND = { transparent: true, depthWrite: false, depthTest: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor };
+const FX_FS = `uniform float uNear; uniform sampler2D tDepth; uniform vec2 uRT; varying float vZ;
+  float front(){ float d = texture2D(tDepth, gl_FragCoord.xy / uRT).x; return step(vZ, uNear * 420.0 / (420.0 - d * (420.0 - uNear)) + 0.02); }
+`;
 const snowU = {
   uTime: ZU.uTime, uZMin: ZU.uZMin, uZMax: ZU.uZMax, uZRoof: ZU.uZRoof,
   uCam: { value: new THREE.Vector3() }, uPx: { value: 600 }, uFocus: { value: 20 }, uAperture: { value: 4 },
@@ -3947,14 +3970,14 @@ function makeSnow(n, boxMin, boxSize, follow) {
   g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
   g.setAttribute('seed', new THREE.BufferAttribute(seed, 4));
   const mat = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { ...snowU, uBoxMin: { value: boxMin }, uBoxSize: { value: boxSize }, uFollow: { value: follow ? 1 : 0 } },
+    ...FX_BLEND,
+    uniforms: { ...snowU, ...FXU, uBoxMin: { value: boxMin }, uBoxSize: { value: boxSize }, uFollow: { value: follow ? 1 : 0 } },
     vertexShader: ZONE_VS + `
       attribute vec4 seed;
       uniform float uTime, uPx, uFocus, uAperture, uFollow, uFogD, uAmb;
       uniform vec3 uBoxMin, uBoxSize, uCam; uniform sampler2D tFocus; uniform float uAuto;
       uniform vec3 uLP[${NSL}]; uniform vec3 uLC[${NSL}]; uniform float uLR[${NSL}];
-      varying float vA; varying vec3 vCol; varying float vSoft;
+      varying float vA; varying vec3 vCol; varying float vSoft; varying float vZ;
       void main(){
         float sp = 0.75 + seed.w * 0.55;
         vec3 p = seed.xyz * uBoxSize;
@@ -3978,21 +4001,20 @@ function makeSnow(n, boxMin, boxSize, follow) {
         float px = (0.022 + seed.w * 0.02) * uPx / z;
         float fd = uAuto > 0.5 ? texture2D(tFocus, vec2(0.5)).r : uFocus;
         float coc = uAperture * abs(z - fd) / z;
-        float size = clamp(px + coc, 1.0, 72.0);
-        gl_PointSize = size;
+        float size = clamp(px + coc, 2.0, 72.0);   // 1 画素の点は画素から画素へ跳んで瞬くので、2 画素より小さくしない（そのぶん淡く）
+        gl_PointSize = size; vZ = z;
         vSoft = clamp(coc / size, 0.0, 1.0);
         float fog = exp(-uFogD * uFogD * z * z);
         vA = clamp((px * px) / (size * size) * 1.6, 0.012, 1.0) * fog * smoothstep(0.15, 0.6, z);
         vCol = col;
         gl_Position = projectionMatrix * mv;
       }`,
-    fragmentShader: `uniform float uGain; varying float vA; varying vec3 vCol; varying float vSoft;
+    fragmentShader: FX_FS + `uniform float uGain; varying float vA; varying vec3 vCol; varying float vSoft;
       void main(){ vec2 c = gl_PointCoord - 0.5; float r = length(c) * 2.0; if (r > 1.0) discard;
-        float a = mix(1.0 - smoothstep(0.35, 1.0, r), 1.0 - smoothstep(0.82, 1.0, r), vSoft);
-        gl_FragColor = vec4(vCol * a * vA * uGain, 1.0); }`,
+        float a = mix(1.0 - smoothstep(0.35, 1.0, r), (1.0 - smoothstep(0.66, 1.0, r)) * 0.72, vSoft);
+        gl_FragColor = vec4(vCol * a * vA * uGain * front(), 1.0); }`,
   });
-  const pts = new THREE.Points(g, mat); pts.frustumCulled = false; pts.renderOrder = 7;
-  scene.add(pts);
+  const pts = new THREE.Points(g, mat); pts.frustumCulled = false; fxScene.add(pts);
   return pts;
 }
 const snowFar = makeSnow(26000, new THREE.Vector3(BASE.x0 - 2, -0.5, BASE.z0 - 2), new THREE.Vector3(BASE.x1 - BASE.x0 + 4, 28, BASE.z1 - BASE.z0 + 4), false);
@@ -4046,21 +4068,21 @@ makePlume({ count: 120, origin: new THREE.Vector3(-18.6, 5.2, 22.6), vel: new TH
   g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
   g.setAttribute('seed', new THREE.BufferAttribute(seed, 4));
   const mat = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uTime: ZU.uTime, uPx: snowU.uPx, uB0: { value: new THREE.Vector3((KIN.x0 + KIN.x1) / 2, 1.9, 5.6) }, uB1: { value: new THREE.Vector3(0, -99, 0) } },
-    vertexShader: `attribute vec4 seed; uniform float uTime, uPx; uniform vec3 uB0, uB1; varying float vA;
+    ...FX_BLEND,
+    uniforms: { ...FXU, uTime: ZU.uTime, uPx: snowU.uPx, uFocus: snowU.uFocus, uAperture: snowU.uAperture, uAuto: snowU.uAuto, tFocus: snowU.tFocus, uB0: { value: new THREE.Vector3((KIN.x0 + KIN.x1) / 2, 1.9, 5.6) }, uB1: { value: new THREE.Vector3(0, -99, 0) } },
+    vertexShader: `attribute vec4 seed; uniform float uTime, uPx, uFocus, uAperture, uAuto; uniform sampler2D tFocus; uniform vec3 uB0, uB1; varying float vA; varying float vZ;
       void main(){
         vec3 p = vec3(${(STACK.x0 + 0.65).toFixed(2)} + seed.x * 0.9, 0.5 + seed.y * 2.0, 4.3 + seed.z * 2.8);
         p += vec3(sin(uTime * 0.13 + seed.w * 40.0), sin(uTime * 0.09 + seed.x * 30.0) - uTime * 0.0, cos(uTime * 0.11 + seed.y * 25.0)) * 0.25;
         float l = max(0.0, 1.0 - distance(p, uB0) / 2.0) + max(0.0, 1.0 - distance(p, uB1) / 2.0);
         vec4 mv = modelViewMatrix * vec4(p, 1.0); float z = max(-mv.z, 0.05);
-        gl_PointSize = clamp(0.007 * uPx / z, 1.0, 3.5);
-        vA = l * l * (0.5 + 0.5 * sin(uTime * 2.0 + seed.w * 60.0));
+        float px = 0.007 * uPx / z, coc = uAperture * abs(z - (uAuto > 0.5 ? texture2D(tFocus, vec2(0.5)).r : uFocus)) / z, size = clamp(px + coc, 2.0, 24.0); gl_PointSize = size; vZ = z;
+        vA = min(1.0, px * px / (size * size)) * smoothstep(0.2, 0.7, z) * l * l * (0.5 + 0.5 * sin(uTime * 2.0 + seed.w * 60.0));
         gl_Position = projectionMatrix * mv;
       }`,
-    fragmentShader: `varying float vA; void main(){ vec2 c = gl_PointCoord - 0.5; if (length(c) > 0.5) discard; gl_FragColor = vec4(vec3(1.0, 0.75, 0.45) * vA * 0.9, 1.0); }`,
+    fragmentShader: FX_FS + `varying float vA; void main(){ float r = length(gl_PointCoord - 0.5) * 2.0; if (r > 1.0) discard; gl_FragColor = vec4(vec3(1.0, 0.75, 0.45) * vA * 1.3 * (1.0 - smoothstep(0.3, 1.0, r)) * front(), 1.0); }`,
   });
-  const p = new THREE.Points(g, mat); p.frustumCulled = false; scene.add(p);
+  const p = new THREE.Points(g, mat); p.frustumCulled = false; fxScene.add(p);
 }
 
 // 灯りごとの部屋番号を描画側に渡す
@@ -4122,13 +4144,13 @@ class Post {
           if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) v = 0.7;
           else {
             float s = 0.0;
-            for (int k = 0; k < 5; k++) {
-              vec2 o = k == 0 ? vec2(0.0) : vec2(k == 1 ? 1.0 : k == 2 ? -1.0 : 0.0, k == 3 ? 1.0 : k == 4 ? -1.0 : 0.0) * uTexel * 5.0;
+            for (int k = 0; k < 9; k++) {
+              float fk = float(k); vec2 o = vec2(cos(fk * 2.4), sin(fk * 2.4)) * sqrt(fk / 9.0) * uTexel * 7.0;
               float d = texture2D(tDepth, uv + o).x;
               float zs = d >= 1.0 ? 1e5 : -viewPos(uv + o, d).z;
-              s += step(c.w - 0.35, zs);
+              s += smoothstep(c.w - 0.5, c.w - 0.25, zs);
             }
-            v = mix(0.06, 1.0, s / 5.0);
+            v = mix(0.06, 1.0, s / 9.0);
           }
         }
         gl_FragColor = vec4(v, 0.0, 0.0, 1.0);
@@ -4167,9 +4189,9 @@ class Post {
 
     // 隅の暗さ（SSAO）：法線は深さから作り直す
     this.mAO = mk(VIEWPOS_GLSL + `
-      uniform sampler2D tDepth; uniform mat4 uProj; uniform vec2 uTexel; uniform float uRadius; varying vec2 vUv;
+      uniform sampler2D tDepth; uniform mat4 uProj; uniform vec2 uTexel; uniform float uRadius, uSpin; varying vec2 vUv;
       vec3 VP(vec2 uv){ return viewPos(uv, texture2D(tDepth, uv).x); }
-      float h12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+      float ign(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
       void main(){
         float d = texture2D(tDepth, vUv).x;
         if (d >= 1.0) { gl_FragColor = vec4(1.0); return; }
@@ -4178,20 +4200,20 @@ class Post {
         vec3 px1 = VP(vUv + vec2(tx.x, 0.0)), px0 = VP(vUv - vec2(tx.x, 0.0)), py1 = VP(vUv + vec2(0.0, tx.y)), py0 = VP(vUv - vec2(0.0, tx.y));
         vec3 dx = abs(px1.z - p.z) < abs(p.z - px0.z) ? px1 - p : p - px0;
         vec3 dy = abs(py1.z - p.z) < abs(p.z - py0.z) ? py1 - p : p - py0;
-        vec3 n = normalize(cross(dx, dy)); if (n.z < 0.0) n = -n;
+        vec3 n = normalize(cross(dx, dy)); if (dot(n, p) > 0.0) n = -n;   // 表は必ず視点の側。n.z の符号で決めると、水平に見る床や棚板で裏返って点滅する
         float r = uRadius * mix(1.0, 3.0, smoothstep(12.0, 70.0, -p.z));
         vec3 t = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0))), b = cross(n, t);
-        float rot = h12(vUv / uTexel) * 6.2831, occ = 0.0;
+        float rot = ign(floor(vUv / uTexel * 0.5) + 5.588238 * uSpin) * 6.2831, occ = 0.0;
         for (int i = 0; i < 12; i++) {
           float fi = float(i), a = fi * 2.39996 + rot, rr = sqrt((fi + 0.5) / 12.0);
           vec3 dir = normalize(t * cos(a) * rr + b * sin(a) * rr + n * (0.25 + fract(fi * 0.618 + 0.3)));
           vec3 sp = p + dir * r * (0.3 + 0.7 * fract(fi * 0.37 + 0.1));
           vec4 c = uProj * vec4(sp, 1.0); vec2 suv = c.xy / c.w * 0.5 + 0.5;
           float sz = VP(suv).z, diff = sz - sp.z;
-          occ += step(0.03, diff) * smoothstep(r * 2.0, 0.0, diff);  // 手前にあって近いものだけ
+          occ += smoothstep(0.015, 0.045, diff) * smoothstep(r * 2.0, 0.0, diff);  // 手前にあって近いものだけ
         }
         gl_FragColor = vec4(vec3(1.0 - occ / 12.0), 1.0);
-      }`, { ...this.camU, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uRadius: { value: 0.5 } });
+      }`, { ...this.camU, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uRadius: { value: 0.5 }, uSpin: { value: 0 } });
     this.mAOBlur = mk(`
       uniform sampler2D tSrc, tDepth; uniform vec2 uTexel; uniform float uNear, uFar; varying vec2 vUv;
       float lz(float d){ return uNear * uFar / (uFar - d * (uFar - uNear)); }
@@ -4205,7 +4227,7 @@ class Post {
         gl_FragColor = vec4(vec3(acc / max(w, 1e-4)), 1.0);
       }`, { tSrc: { value: null }, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uNear: this.cocU.uNear, uFar: this.cocU.uFar });
     // 場面に隅の暗さを掛け、霧の中の光を足す（発光と霧の遠景には暗さを掛けない）
-    this.mLit = mk(VIEWPOS_GLSL + `
+    this.mLit = mk(VIEWPOS_GLSL + COC_GLSL + `
       uniform sampler2D tColor, tDepth, tAO, tInsc; uniform float uAOAmt, uFogD; varying vec2 vUv;
       void main(){
         vec3 c = texture2D(tColor, vUv).rgb;
@@ -4220,19 +4242,57 @@ class Post {
           c *= mix(1.0, ao * ao, k);
         }
         c += texture2D(tInsc, vUv).rgb;
-        gl_FragColor = vec4(c, 1.0);
-      }`, { ...this.camU, tColor: { value: null }, tDepth: { value: null }, tAO: { value: null }, tInsc: { value: null }, uAOAmt: { value: QUALITY ? 1 : 0 }, uFogD: this.scatU.uFogD });
+        if (!(dot(c, vec3(1.0)) < 1e5)) c = vec3(0.0);
+        gl_FragColor = vec4(c, cocOf(d));                // ボケの大きさも一緒にならすので、alpha に載せて渡す
+      }`, { ...this.camU, ...this.cocU, tColor: { value: null }, tDepth: { value: null }, tAO: { value: null }, tInsc: { value: null }, uAOAmt: { value: QUALITY ? 1 : 0 }, uFogD: this.scatU.uFogD });
 
+    // 時間方向のならし（TAA）：コマごとに半画素以下ずらして描き、前のコマまでの結果を視点の動きに合わせて重ねる。
+    // 細い線・遠くの小物・札の文字が、画素の境目で出たり消えたりしない。動く物は、まわり 3×3 画素の色の範囲に収めて残像を防ぐ
+    this.mTaa = mk(`
+      uniform sampler2D tCur, tHist, tDepth; uniform mat4 uReproj; uniform vec2 uTexel; uniform float uBlend; varying vec2 vUv;
+      float L(vec3 c){ return dot(c, vec3(0.25, 0.5, 0.25)); }
+      vec3 T(vec3 c){ return c / (1.0 + L(c)); }
+      vec3 IT(vec3 c){ return c / max(1.0 - L(c), 1e-3); }
+      vec4 hist(vec2 uv){                                     // なまらない補間（Catmull-Rom を 5 回の読み取りで）
+        vec2 sp = uv / uTexel, t1 = floor(sp - 0.5) + 0.5, f = sp - t1;
+        vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+        vec2 w12 = w1 + w2, p0 = (t1 - 1.0) * uTexel, p3 = (t1 + 2.0) * uTexel, p12 = (t1 + w2 / w12) * uTexel;
+        vec4 a = texture2D(tHist, vec2(p12.x, p0.y)) * (w12.x * w0.y), b = texture2D(tHist, vec2(p0.x, p12.y)) * (w0.x * w12.y), c = texture2D(tHist, p12) * (w12.x * w12.y),
+             d = texture2D(tHist, vec2(p3.x, p12.y)) * (w3.x * w12.y), e = texture2D(tHist, vec2(p12.x, p3.y)) * (w12.x * w3.y);
+        float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+        return (a + b + c + d + e) / w;
+      }
+      void main(){
+        vec4 cur = texture2D(tCur, vUv);
+        if (uBlend >= 1.0) { gl_FragColor = cur; return; }
+        vec3 m1 = vec3(0.0), m2 = vec3(0.0); float dn = 1.0, a0 = 1e3, a1 = -1e3; vec2 du = vUv;
+        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+          vec2 uv = vUv + vec2(float(i), float(j)) * uTexel;
+          vec4 s = texture2D(tCur, uv); vec3 c = T(s.rgb); m1 += c; m2 += c * c; a0 = min(a0, s.a); a1 = max(a1, s.a);
+          float d = texture2D(tDepth, uv).x; if (d < dn) { dn = d; du = uv; }
+        }
+        vec4 pp = uReproj * vec4(du * 2.0 - 1.0, dn * 2.0 - 1.0, 1.0);
+        vec2 mv = pp.xy / pp.w * 0.5 + 0.5 - du, hu = vUv + mv;
+        if (pp.w <= 0.0 || hu.x < 0.0 || hu.y < 0.0 || hu.x > 1.0 || hu.y > 1.0) { gl_FragColor = cur; return; }
+        vec4 h = hist(hu);
+        if (!(abs(dot(h, vec4(1.0))) < 1e5)) h = cur;      // 壊れた画素が前のコマから居座らないように
+        vec3 hc = T(max(h.rgb, vec3(0.0))), cc = T(cur.rgb);
+        m1 /= 9.0; vec3 sd = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)));
+        float sl = length(mv / uTexel), g = mix(1.75, 1.0, smoothstep(0.3, 4.0, sl));   // ほぼ止まっているときは広めに許す
+        vec3 ex = sd * g + 0.004, v = hc - m1, q = abs(v / ex); float k = max(q.x, max(q.y, q.z));
+        if (k > 1.0) hc = m1 + v / k;
+        float df = abs(L(cc) - L(hc)) / max(max(L(cc), L(hc)), 0.15), bl = max(uBlend, mix(0.05, 0.11, df * df));
+        gl_FragColor = vec4(IT(mix(hc, cc, bl)), mix(clamp(h.a, a0, a1), cur.a, bl));
+      }`, { tCur: { value: null }, tHist: { value: null }, tDepth: { value: null }, uReproj: { value: new THREE.Matrix4() }, uTexel: { value: new THREE.Vector2() }, uBlend: { value: 1 } });
+    this.taa = Q.get('taa') !== '0'; this.hn = 0; this.ji = 0; this.hi = 0;
+    this.baseProj = new THREE.Matrix4(); this.curVP = new THREE.Matrix4(); this.prevVP = new THREE.Matrix4(); this.tmpM = new THREE.Matrix4();
     this.mPre = mk(COC_GLSL + `
-      uniform sampler2D tColor, tDepth; uniform vec2 texel; varying vec2 vUv;
+      uniform sampler2D tColor; uniform vec2 texel; varying vec2 vUv;
       void main(){
         vec2 o = texel * 0.5;
-        vec3 c = texture2D(tColor, vUv + vec2(-o.x, -o.y)).rgb + texture2D(tColor, vUv + vec2(o.x, -o.y)).rgb
-               + texture2D(tColor, vUv + vec2(-o.x, o.y)).rgb + texture2D(tColor, vUv + vec2(o.x, o.y)).rgb;
-        float d = min(min(texture2D(tDepth, vUv + vec2(-o.x, -o.y)).x, texture2D(tDepth, vUv + vec2(o.x, -o.y)).x),
-                      min(texture2D(tDepth, vUv + vec2(-o.x, o.y)).x, texture2D(tDepth, vUv + vec2(o.x, o.y)).x));
-        gl_FragColor = vec4(min(c * 0.25, vec3(80.0)), cocOf(d));
-      }`, { ...this.cocU, tColor: { value: null }, tDepth: { value: null }, texel: { value: new THREE.Vector2() } });
+        vec4 a = texture2D(tColor, vUv + vec2(-o.x, -o.y)), b = texture2D(tColor, vUv + vec2(o.x, -o.y)), c = texture2D(tColor, vUv + vec2(-o.x, o.y)), d = texture2D(tColor, vUv + vec2(o.x, o.y));
+        gl_FragColor = vec4(min((a.rgb + b.rgb + c.rgb + d.rgb) * 0.25, vec3(80.0)), min(min(a.a, b.a), min(c.a, d.a)));
+      }`, { ...this.cocU, tColor: { value: null }, texel: { value: new THREE.Vector2() } });
     this.mBokeh = mk(`
       uniform sampler2D tSrc; uniform vec2 texel; uniform float uMaxCoc; varying vec2 vUv;
       #define N 72
@@ -4253,14 +4313,15 @@ class Post {
         gl_FragColor = vec4(acc / tot, cs);
       }`, { tSrc: { value: null }, texel: { value: new THREE.Vector2() }, uMaxCoc: this.cocU.uMaxCoc });
     this.mComp = mk(COC_GLSL + `
-      uniform sampler2D tColor, tDepth, tBokeh; varying vec2 vUv;
+      uniform sampler2D tColor, tBokeh; uniform vec2 texel; varying vec2 vUv;
       void main(){
-        vec3 sharp = texture2D(tColor, vUv).rgb;
-        vec4 b = texture2D(tBokeh, vUv);
-        float cc = abs(cocOf(texture2D(tDepth, vUv).x));
-        float k = smoothstep(0.4, 1.4, cc);
-        gl_FragColor = vec4(mix(sharp, b.rgb, k), 1.0);
-      }`, { ...this.cocU, tColor: { value: null }, tDepth: { value: null }, tBokeh: { value: null } });
+        vec4 sharp = texture2D(tColor, vUv), b = texture2D(tBokeh, vUv);
+        float k = smoothstep(0.4, 1.4, abs(sharp.a));
+        // ならしたぶんの甘さを、ピントの合った所だけ少し引き締める
+        vec3 av = (texture2D(tColor, vUv + vec2(texel.x, 0.0)).rgb + texture2D(tColor, vUv - vec2(texel.x, 0.0)).rgb + texture2D(tColor, vUv + vec2(0.0, texel.y)).rgb + texture2D(tColor, vUv - vec2(0.0, texel.y)).rgb) * 0.25;
+        sharp.rgb += clamp((sharp.rgb - av) * 0.4, -0.16 * sharp.rgb, 0.16 * sharp.rgb);
+        gl_FragColor = vec4(mix(sharp.rgb, b.rgb, k), 1.0);
+      }`, { ...this.cocU, tColor: { value: null }, tBokeh: { value: null }, texel: { value: new THREE.Vector2() } });
     // 最初の縮小は 13 点（中心の 4 点を重く）。1 画素の雪のきらめきがにじみの中でちらつかない
     this.mBright = mk(`uniform sampler2D tSrc; uniform vec2 texel; uniform float uTh, uHaze; varying vec2 vUv;
       vec3 T(vec2 o){ return min(texture2D(tSrc, vUv + o * texel).rgb, vec3(40.0)); }
@@ -4305,7 +4366,7 @@ class Post {
         col *= 1.0 - uVig * dot(dc, dc) * 1.7;
         col = pow(col, vec3(1.0 / 2.2));
         float n = fract(sin(dot(vUv * uRes + fract(uTime) * 91.7, vec2(12.9898, 78.233))) * 43758.5453);
-        col += (n - 0.5) * 0.03 * (1.0 - 0.6 * dot(col, vec3(0.2126, 0.7152, 0.0722)));
+        col += (n - 0.5) * 0.012 * (1.0 - 0.6 * dot(col, vec3(0.2126, 0.7152, 0.0722)));
         gl_FragColor = vec4(col, 1.0);
       }`, { tColor: { value: null }, tBloom: { value: null }, uBloom: { value: 0.9 }, uExposure: { value: 1 }, uTime: ZU.uTime, uVig: { value: 0.55 }, uRes: { value: new THREE.Vector2() }, uAgX: { value: Q.get('tone') === 'aces' ? 0 : 1 }, uSat: { value: 1.28 }, toneMappingExposure: { value: 1 } });
     this.rts = [];
@@ -4316,7 +4377,7 @@ class Post {
     const rt = (W, H, o = {}) => { const r = new THREE.WebGLRenderTarget(Math.max(1, W | 0), Math.max(1, H | 0), { type: THREE.HalfFloatType, depthBuffer: false, ...o }); this.rts.push(r); return r; };
     const msaa = Q.get('msaa') === '0' ? 0 : 4;
     this.rScene = rt(w, h, { depthBuffer: true, samples: msaa, depthTexture: new THREE.DepthTexture(w, h, THREE.FloatType) });
-    this.rLit = rt(w, h);
+    this.rLit = rt(w, h); this.rHist = this.taa ? [rt(w, h), rt(w, h)] : null; this.hn = 0;
     this.rInsc = rt(w / 2, h / 2); this.rAO = rt(w / 2, h / 2); this.rAO2 = rt(w / 2, h / 2);
     this.rVis = rt(NS, 1, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
     this.rFocus = [rt(1, 1, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }), rt(1, 1, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter })];
@@ -4330,7 +4391,18 @@ class Post {
     this.mFinal.uniforms.uRes.value.set(w, h);
   }
   pass(mat, target) { this.quad.material = mat; renderer.setRenderTarget(target); renderer.render(this.scene, this.cam); }
+  // 描く位置を、コマごとに 1 画素の中で少しずらす（16 コマでひと回り）
+  jitter() {
+    this.baseProj.copy(camera.projectionMatrix);
+    this.curVP.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    if (!this.taa) return;
+    const hal = (i, b) => { let f = 1, q = 0; for (; i > 0; i = Math.floor(i / b)) { f /= b; q += f * (i % b); } return q; };
+    this.ji = (this.ji % 16) + 1;
+    camera.projectionMatrix.elements[8] += (hal(this.ji, 2) - 0.5) * 2 / this.w; camera.projectionMatrix.elements[9] += (hal(this.ji, 3) - 0.5) * 2 / this.h;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  }
   render() {
+    if (this.focusSnap) this.hn = 0;
     renderer.setRenderTarget(this.rScene);
     renderer.render(scene, camera);
     const depth = this.rScene.depthTexture;
@@ -4348,6 +4420,7 @@ class Post {
     this.pass(this.mInsc, this.rInsc);
     if (QUALITY) {
       this.mAO.uniforms.tDepth.value = depth; this.mAO.uniforms.uTexel.value.set(1 / this.w, 1 / this.h);
+      this.mAO.uniforms.uSpin.value = this.taa ? this.ji : 0;
       this.pass(this.mAO, this.rAO);
       this.mAOBlur.uniforms.tSrc.value = this.rAO.texture; this.mAOBlur.uniforms.tDepth.value = depth; this.mAOBlur.uniforms.uTexel.value.set(2 / this.w, 2 / this.h);
       this.pass(this.mAOBlur, this.rAO2);
@@ -4355,14 +4428,27 @@ class Post {
     const lu = this.mLit.uniforms;
     lu.tColor.value = this.rScene.texture; lu.tDepth.value = depth; lu.tAO.value = this.rAO2.texture; lu.tInsc.value = this.rInsc.texture;
     this.pass(this.mLit, this.rLit);
+    if (this.taa) {
+      const t = this.mTaa.uniforms, dst = this.rHist[1 - this.hi];
+      t.tCur.value = this.rLit.texture; t.tHist.value = this.rHist[this.hi].texture; t.tDepth.value = depth; t.uTexel.value.set(1 / this.w, 1 / this.h);
+      t.uReproj.value.multiplyMatrices(this.prevVP, this.tmpM.copy(this.curVP).invert());
+      t.uBlend.value = this.hn === 0 ? 1 : Math.max(0.05, 1 / (this.hn + 1)); this.hn++;
+      this.pass(this.mTaa, dst); this.hi = 1 - this.hi;
+      camera.projectionMatrix.copy(this.baseProj); camera.projectionMatrixInverse.copy(this.baseProj).invert();
+    }
+    this.prevVP.copy(this.curVP);
+    const lit = (this.taa ? this.rHist[this.hi] : this.rLit).texture;
     const u = this.mPre.uniforms;
-    u.tColor.value = this.rLit.texture; u.tDepth.value = this.rScene.depthTexture; u.texel.value.set(1 / this.w, 1 / this.h);
+    u.tColor.value = lit; u.texel.value.set(1 / this.w, 1 / this.h);
     this.pass(this.mPre, this.rHalfA);
     this.mBokeh.uniforms.tSrc.value = this.rHalfA.texture; this.mBokeh.uniforms.texel.value.set(2 / this.w, 2 / this.h);
     this.pass(this.mBokeh, this.rHalfB);
     const c = this.mComp.uniforms;
-    c.tColor.value = this.rLit.texture; c.tDepth.value = this.rScene.depthTexture; c.tBokeh.value = this.rHalfB.texture;
+    c.texel.value.set(1 / this.w, 1 / this.h); c.tColor.value = lit; c.tBokeh.value = this.rHalfB.texture;
     this.pass(this.mComp, this.rComp);
+    // 雪と埃を描き足す（ぼけの大きさは粒ごとに持っているので、ぼけの処理より後に）
+    FXU.tDepth.value = depth; FXU.uNear.value = camera.near; FXU.uRT.value.set(this.w, this.h);
+    renderer.autoClear = false; renderer.setRenderTarget(this.rComp); renderer.render(fxScene, camera); renderer.autoClear = true;
     this.mBright.uniforms.tSrc.value = this.rComp.texture; this.mBright.uniforms.texel.value.set(1 / this.w, 1 / this.h);
     this.pass(this.mBright, this.down[0]);
     for (let i = 1; i < this.down.length; i++) {
@@ -4955,16 +5041,18 @@ state.show = (i, cam) => { applyView(i); if (cam) { camState.pos.set(cam[0], cam
 state.stopAt = window.__stopAt || 0;
 state.sound = SOUND;
 let DT = 1 / 60, lastFrame = performance.now();
-// 重い端末では描画の倍率を下げ、軽ければ戻す（1.5 秒ごとに判定）
-const SCALER = { scale: 1, acc: 0, n: 0, t0: performance.now() };
+// 重い端末では描画の倍率を下げ、軽ければ戻す（1.5 秒ごとに判定）。60 Hz の画面では 1 コマが 16.7 ms より短くならないので、
+// 余裕のある状態がしばらく続いたら一段上げてみて、重くなったら下げ、次に試すまでの間を倍にする（行ったり来たりさせない）
+const SCALER = { scale: 1, acc: 0, n: 0, t0: performance.now(), calm: 0, wait: 4, tried: false };
 function autoScale(ms) {
-  if (FIXED_T !== null) return;
+  if (FIXED_T !== null || ms > 250) return;
   SCALER.acc += ms; SCALER.n++;
   const now = performance.now();
   if (now - SCALER.t0 < 1500) return;
   const avg = SCALER.acc / SCALER.n; SCALER.acc = 0; SCALER.n = 0; SCALER.t0 = now;
   let s = SCALER.scale;
-  if (avg > 21) s = Math.max(0.55, s - 0.1); else if (avg < 15.5) s = Math.min(1, s + 0.08);
+  if (avg > 21) { s = Math.max(0.55, s - 0.1); SCALER.calm = 0; if (SCALER.tried) { SCALER.wait = Math.min(64, SCALER.wait * 2); SCALER.tried = false; } }
+  else if (avg < 18 && s < 1) { if (++SCALER.calm >= SCALER.wait) { s = Math.min(1, s + 0.1); SCALER.calm = 0; SCALER.tried = true; } }
   if (Math.abs(s - SCALER.scale) > 1e-3) { SCALER.scale = s; renderer.setPixelRatio(DPR * s); resize(); }
 }
 function frame() {
@@ -5041,7 +5129,8 @@ function frame() {
     camera.lookAt(look);
     camera.fov = fovP((state.fov || v.fov) * zf);
   }
-  camera.updateProjectionMatrix();
+  camera.near = camZoneOf(camera.position) === 0 ? 0.3 : 0.12;   // 手前を切り詰めて、深さの目盛りを細かく使う
+  camera.updateProjectionMatrix(); post.cocU.uNear.value = camera.near;
   const focusDist = v.focus ?? camera.position.distanceTo(v.mode === 'orbit' ? camState.tgt : look);
   post.cocU.uFocus.value = focusDist;
   // 館内で寄ったり見回したりしたら、画面の中心にピントを合わせ、寄るほど奥行きを深くする（札や背文字が読めるように）
@@ -5143,6 +5232,7 @@ function frame() {
   snowU.uLR.value[NSL - 1] = 5;
 
   camera.updateMatrixWorld();
+  post.jitter();
   const cu = post.camU;
   cu.uInvProj.value.copy(camera.projectionMatrixInverse); cu.uProj.value.copy(camera.projectionMatrix);
   cu.uCamWorld.value.copy(camera.matrixWorld); cu.uViewProj.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
